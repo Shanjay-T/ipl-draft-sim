@@ -22,6 +22,19 @@ import {
   TurnPace,
 } from '@/types/tournament';
 import {
+  connectToRoom,
+  generateRoomCode,
+  getOrCreateClientId,
+  loadLocalRoomSnapshot,
+  OnlineRoomMeta,
+  RoomBroadcastEvent,
+  RoomConnection,
+  RoomMode,
+  RoomRole,
+  sanitizeRoomCode,
+  saveLocalRoomSnapshot,
+} from '@/lib/realtime/roomClient';
+import {
   autoSelectBestXI,
   canDraftPlayer,
   filterPlayersByEra,
@@ -48,6 +61,7 @@ import { computeStandings } from '@/lib/engine/standings';
 
 export type GamePhase =
   | 'setup'
+  | 'rooms'
   | 'free_mode'
   | 'quick_match'
   | 'draft'
@@ -101,6 +115,27 @@ function saveHistory(entries: SeasonHistoryEntry[]) {
   }
 }
 
+export interface OnlineRoomSession {
+  code: string;
+  role: RoomRole;
+  mySlot: 1 | 2;
+  clientId: string;
+  meta: OnlineRoomMeta;
+  transportMode: 'supabase' | 'local';
+  connectionStatus: 'connected' | 'reconnecting' | 'disconnected';
+  opponentOnline: boolean;
+  error?: string | null;
+}
+
+let activeRoomConnection: RoomConnection | null = null;
+
+function makeTeamCodeFromName(name: string, fallback: string): string {
+  const clean = name.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (clean.length >= 3) return clean.slice(0, 3);
+  if (clean.length > 0) return (clean + fallback).slice(0, 3);
+  return fallback;
+}
+
 export interface RoomConfig {
   user1: ExpansionTeamConfig;
   user2: ExpansionTeamConfig;
@@ -142,6 +177,10 @@ export interface GameState {
   quickLiveMatch: LiveMatchState | null;
   pendingMatchId: string | null;
   seasonHistory: SeasonHistoryEntry[];
+
+  // Online Multiplayer Room state
+  onlineRoom: OnlineRoomSession | null;
+  pendingRoomCode: string | null;
 
   // Helpers
   getTeamMap: () => Record<TeamCode, FranchiseInfo>;
@@ -205,6 +244,13 @@ export interface GameState {
   simToPlayoffs: () => void;
   simNextPlayoffMatch: () => void;
   resetToLobby: () => void;
+
+  // Online Room actions
+  setPendingRoomCode: (code: string | null) => void;
+  createOnlineRoom: (hostName: string, mode: RoomMode) => void;
+  joinOnlineRoom: (guestName: string, rawCode: string) => void;
+  startOnlineDraft: () => void;
+  leaveOnlineRoom: () => void;
 }
 
 const DEFAULT_USER1: ExpansionTeamConfig = {
@@ -433,6 +479,8 @@ export const useGameStore = create<GameState>((set, get) => ({
   quickLiveMatch: null,
   pendingMatchId: null,
   seasonHistory: loadHistory(),
+  onlineRoom: null,
+  pendingRoomCode: null,
 
   getTeamMap: () => {
     const { user1, user2 } = get().config;
@@ -587,10 +635,16 @@ export const useGameStore = create<GameState>((set, get) => ({
     if (state.currentPickIndex >= TOTAL_DRAFT_PICKS) {
       return { ok: false, reason: 'Draft is already complete.' };
     }
+    const activeSlot = state.getActiveDraftSlot();
+    if (
+      state.onlineRoom?.meta.status === 'drafting' &&
+      activeSlot !== state.onlineRoom.mySlot
+    ) {
+      return { ok: false, reason: "Opponent's turn — please wait." };
+    }
     const player = PLAYER_MAP[playerId];
     if (!player) return { ok: false, reason: 'Player not found.' };
 
-    const activeSlot = state.getActiveDraftSlot();
     const activeTeam =
       activeSlot === 1 ? state.config.user1.code : state.config.user2.code;
     const roster = state.rosters[activeTeam];
@@ -629,7 +683,22 @@ export const useGameStore = create<GameState>((set, get) => ({
         prepQueueSlots: [1, 2],
         pendingMatchId: null,
         phase: 'xi_builder',
+        onlineRoom: state.onlineRoom
+          ? {
+              ...state.onlineRoom,
+              meta: { ...state.onlineRoom.meta, status: 'completed' },
+            }
+          : null,
       });
+      if (state.onlineRoom && activeRoomConnection) {
+        void activeRoomConnection.send({
+          type: 'draft_pick',
+          playerId,
+          slot: activeSlot,
+          pickIndex: state.currentPickIndex,
+          senderId: state.onlineRoom.clientId,
+        });
+      }
       return { ok: true };
     }
 
@@ -656,10 +725,28 @@ export const useGameStore = create<GameState>((set, get) => ({
         [nextSlot]: nextRoll,
       },
     });
+    if (state.onlineRoom && activeRoomConnection) {
+      const senderId = state.onlineRoom.clientId;
+      void activeRoomConnection.send({
+        type: 'draft_pick',
+        playerId,
+        slot: activeSlot,
+        pickIndex: state.currentPickIndex,
+        senderId,
+      });
+      void activeRoomConnection.send({
+        type: 'roll_update',
+        slot: nextSlot,
+        roll: nextRoll,
+        retriesByUser: state.retriesByUser,
+        senderId,
+      });
+    }
     return { ok: true };
   },
 
   autoDraftRemaining: () => {
+    if (get().onlineRoom?.meta.status === 'drafting') return;
     let guard = 0;
     while (
       get().phase === 'draft' &&
@@ -685,6 +772,9 @@ export const useGameStore = create<GameState>((set, get) => ({
   rollForTurn: () => {
     const s = get();
     const slot = s.getActiveDraftSlot();
+    if (s.onlineRoom?.meta.status === 'drafting' && slot !== s.onlineRoom.mySlot) {
+      return;
+    }
     const team = slot === 1 ? s.config.user1.code : s.config.user2.code;
     const roll = rollStumpVerse(
       s.getEligiblePool(),
@@ -695,11 +785,23 @@ export const useGameStore = create<GameState>((set, get) => ({
     set({
       stumpVerseRollByUser: { ...s.stumpVerseRollByUser, [slot]: roll },
     });
+    if (s.onlineRoom && activeRoomConnection) {
+      void activeRoomConnection.send({
+        type: 'roll_update',
+        slot,
+        roll,
+        retriesByUser: s.retriesByUser,
+        senderId: s.onlineRoom.clientId,
+      });
+    }
   },
 
   rerollStumpVerse: () => {
     const s = get();
     const slot = s.getActiveDraftSlot();
+    if (s.onlineRoom?.meta.status === 'drafting' && slot !== s.onlineRoom.mySlot) {
+      return;
+    }
     if (s.retriesByUser[slot] <= 0) return;
     const team = slot === 1 ? s.config.user1.code : s.config.user2.code;
     const roll = rollStumpVerse(
@@ -708,40 +810,76 @@ export const useGameStore = create<GameState>((set, get) => ({
       s.rosters[team].squad,
       s.stumpVerseRollByUser[slot]
     );
+    const nextRetries = {
+      ...s.retriesByUser,
+      [slot]: s.retriesByUser[slot] - 1,
+    };
     set({
       stumpVerseRollByUser: { ...s.stumpVerseRollByUser, [slot]: roll },
-      retriesByUser: {
-        ...s.retriesByUser,
-        [slot]: s.retriesByUser[slot] - 1,
-      },
+      retriesByUser: nextRetries,
     });
+    if (s.onlineRoom && activeRoomConnection) {
+      void activeRoomConnection.send({
+        type: 'roll_update',
+        slot,
+        roll,
+        retriesByUser: nextRetries,
+        senderId: s.onlineRoom.clientId,
+      });
+    }
   },
 
-  toggleHoldFranchise: () =>
-    set((s) => {
-      const slot = s.getActiveDraftSlot();
-      const curr = s.stumpVerseRollByUser[slot];
-      if (!curr) return s;
-      return {
-        stumpVerseRollByUser: {
-          ...s.stumpVerseRollByUser,
-          [slot]: { ...curr, holdFranchise: !curr.holdFranchise },
-        },
-      };
-    }),
+  toggleHoldFranchise: () => {
+    const s = get();
+    const slot = s.getActiveDraftSlot();
+    if (s.onlineRoom?.meta.status === 'drafting' && slot !== s.onlineRoom.mySlot) {
+      return;
+    }
+    const curr = s.stumpVerseRollByUser[slot];
+    if (!curr) return;
+    const updated = { ...curr, holdFranchise: !curr.holdFranchise };
+    set({
+      stumpVerseRollByUser: {
+        ...s.stumpVerseRollByUser,
+        [slot]: updated,
+      },
+    });
+    if (s.onlineRoom && activeRoomConnection) {
+      void activeRoomConnection.send({
+        type: 'roll_update',
+        slot,
+        roll: updated,
+        retriesByUser: s.retriesByUser,
+        senderId: s.onlineRoom.clientId,
+      });
+    }
+  },
 
-  toggleHoldSeason: () =>
-    set((s) => {
-      const slot = s.getActiveDraftSlot();
-      const curr = s.stumpVerseRollByUser[slot];
-      if (!curr) return s;
-      return {
-        stumpVerseRollByUser: {
-          ...s.stumpVerseRollByUser,
-          [slot]: { ...curr, holdSeason: !curr.holdSeason },
-        },
-      };
-    }),
+  toggleHoldSeason: () => {
+    const s = get();
+    const slot = s.getActiveDraftSlot();
+    if (s.onlineRoom?.meta.status === 'drafting' && slot !== s.onlineRoom.mySlot) {
+      return;
+    }
+    const curr = s.stumpVerseRollByUser[slot];
+    if (!curr) return;
+    const updated = { ...curr, holdSeason: !curr.holdSeason };
+    set({
+      stumpVerseRollByUser: {
+        ...s.stumpVerseRollByUser,
+        [slot]: updated,
+      },
+    });
+    if (s.onlineRoom && activeRoomConnection) {
+      void activeRoomConnection.send({
+        type: 'roll_update',
+        slot,
+        roll: updated,
+        retriesByUser: s.retriesByUser,
+        senderId: s.onlineRoom.clientId,
+      });
+    }
+  },
 
   updateStartingXI: (franchise, xiIds) =>
     set((s) => ({
@@ -1159,10 +1297,460 @@ export const useGameStore = create<GameState>((set, get) => ({
     });
   },
 
-  resetToLobby: () =>
+  setPendingRoomCode: (code) =>
+    set({ pendingRoomCode: code ? sanitizeRoomCode(code) : null }),
+
+  createOnlineRoom: (hostName, mode) => {
+    if (activeRoomConnection) {
+      void activeRoomConnection.disconnect();
+      activeRoomConnection = null;
+    }
+    const cleanName = hostName.trim() || 'Host';
+    const code = generateRoomCode();
+    const clientId = getOrCreateClientId();
+    const seed = Math.floor(100000 + Math.random() * 899999);
+    const meta: OnlineRoomMeta = {
+      code,
+      mode,
+      status: 'waiting',
+      seed,
+      hostId: clientId,
+      hostName: cleanName,
+      guestId: null,
+      guestName: null,
+    };
+
+    saveLocalRoomSnapshot(meta);
+
+    const conn = connectToRoom({
+      code,
+      clientId,
+      role: 'host',
+      nickname: cleanName,
+      onConnectionStatus: (connectionStatus) => {
+        set((s) =>
+          s.onlineRoom?.code === code
+            ? { onlineRoom: { ...s.onlineRoom, connectionStatus } }
+            : s
+        );
+      },
+      onPresenceChange: (peers) => {
+        const hasGuest = peers.some((p) => p.role === 'guest');
+        set((s) =>
+          s.onlineRoom?.code === code
+            ? { onlineRoom: { ...s.onlineRoom, opponentOnline: hasGuest } }
+            : s
+        );
+      },
+      onEvent: (event: RoomBroadcastEvent) => {
+        const s = get();
+        if (!s.onlineRoom || s.onlineRoom.code !== code) return;
+
+        if (event.type === 'join_request') {
+          const updatedMeta: OnlineRoomMeta = {
+            ...s.onlineRoom.meta,
+            guestId: event.guestId,
+            guestName: event.guestName,
+          };
+          saveLocalRoomSnapshot(updatedMeta);
+          set({
+            onlineRoom: {
+              ...s.onlineRoom,
+              meta: updatedMeta,
+              opponentOnline: true,
+              error: null,
+            },
+          });
+          void activeRoomConnection?.send({
+            type: 'room_sync',
+            meta: updatedMeta,
+          });
+          return;
+        }
+
+        if (event.type === 'roll_update' && event.senderId !== clientId) {
+          set((curr) => ({
+            stumpVerseRollByUser: {
+              ...curr.stumpVerseRollByUser,
+              [event.slot]: event.roll,
+            },
+            retriesByUser: event.retriesByUser,
+          }));
+          return;
+        }
+
+        if (event.type === 'draft_pick' && event.senderId !== clientId) {
+          if (s.currentPickIndex !== event.pickIndex) return;
+          const player = PLAYER_MAP[event.playerId];
+          if (!player) return;
+          const activeTeam =
+            event.slot === 1 ? s.config.user1.code : s.config.user2.code;
+          const roster = s.rosters[activeTeam];
+          const updatedSquad = [...roster.squad, player];
+          const updatedRosters = {
+            ...s.rosters,
+            [activeTeam]: { ...roster, squad: updatedSquad },
+          };
+          const nextPickIndex = s.currentPickIndex + 1;
+          const nextKeys = [...s.draftedPlayerKeys, player.playerKey];
+
+          if (nextPickIndex >= TOTAL_DRAFT_PICKS) {
+            for (const c of [s.config.user1.code, s.config.user2.code]) {
+              const auto = autoSelectBestXI(updatedRosters[c].squad);
+              updatedRosters[c] = {
+                ...updatedRosters[c],
+                startingXI: auto.startingXI,
+                impactSubs: auto.impactSubs,
+                captainId: auto.captainId,
+              };
+            }
+            const schedule = generateLeagueSchedule(
+              s.config.seed,
+              s.getTeamMap()
+            );
+            set({
+              rosters: updatedRosters,
+              currentPickIndex: nextPickIndex,
+              draftedPlayerKeys: nextKeys,
+              schedule,
+              activePrepSlot: 1,
+              prepQueueSlots: [1, 2],
+              pendingMatchId: null,
+              phase: 'xi_builder',
+              onlineRoom: s.onlineRoom
+                ? {
+                    ...s.onlineRoom,
+                    meta: { ...s.onlineRoom.meta, status: 'completed' },
+                  }
+                : null,
+            });
+          } else {
+            set({
+              rosters: updatedRosters,
+              currentPickIndex: nextPickIndex,
+              draftedPlayerKeys: nextKeys,
+              stumpVerseRollByUser: {
+                ...s.stumpVerseRollByUser,
+                [event.slot]: null,
+              },
+            });
+          }
+          return;
+        }
+
+        if (event.type === 'leave_room' && event.role === 'guest') {
+          const updatedMeta: OnlineRoomMeta =
+            s.onlineRoom.meta.status === 'waiting'
+              ? { ...s.onlineRoom.meta, guestId: null, guestName: null }
+              : s.onlineRoom.meta;
+          set({
+            onlineRoom: {
+              ...s.onlineRoom,
+              meta: updatedMeta,
+              opponentOnline: false,
+            },
+          });
+        }
+      },
+    });
+
+    activeRoomConnection = conn;
+    set({
+      phase: 'rooms',
+      pendingRoomCode: null,
+      onlineRoom: {
+        code,
+        role: 'host',
+        mySlot: 1,
+        clientId,
+        meta,
+        transportMode: conn.mode,
+        connectionStatus: 'connected',
+        opponentOnline: false,
+        error: null,
+      },
+    });
+  },
+
+  joinOnlineRoom: (guestName, rawCode) => {
+    const code = sanitizeRoomCode(rawCode);
+    if (code.length !== 6) {
+      set((s) =>
+        s.onlineRoom
+          ? { onlineRoom: { ...s.onlineRoom, error: 'Enter a 6-character room code.' } }
+          : s
+      );
+      return;
+    }
+    if (activeRoomConnection) {
+      void activeRoomConnection.disconnect();
+      activeRoomConnection = null;
+    }
+    const cleanName = guestName.trim() || 'Guest';
+    const clientId = getOrCreateClientId();
+    const localSnap = loadLocalRoomSnapshot(code);
+
+    const initialMeta: OnlineRoomMeta = localSnap
+      ? { ...localSnap, guestId: clientId, guestName: cleanName }
+      : {
+          code,
+          mode: 'all_time',
+          status: 'waiting',
+          seed: Math.floor(100000 + Math.random() * 899999),
+          hostId: '',
+          hostName: 'Host',
+          guestId: clientId,
+          guestName: cleanName,
+        };
+
+    const conn = connectToRoom({
+      code,
+      clientId,
+      role: 'guest',
+      nickname: cleanName,
+      onConnectionStatus: (connectionStatus) => {
+        set((s) =>
+          s.onlineRoom?.code === code
+            ? { onlineRoom: { ...s.onlineRoom, connectionStatus } }
+            : s
+        );
+        if (connectionStatus === 'connected') {
+          void activeRoomConnection?.send({
+            type: 'join_request',
+            guestId: clientId,
+            guestName: cleanName,
+          });
+        }
+      },
+      onPresenceChange: (peers) => {
+        const hasHost = peers.some((p) => p.role === 'host');
+        set((s) =>
+          s.onlineRoom?.code === code
+            ? { onlineRoom: { ...s.onlineRoom, opponentOnline: hasHost } }
+            : s
+        );
+        if (hasHost) {
+          void activeRoomConnection?.send({
+            type: 'join_request',
+            guestId: clientId,
+            guestName: cleanName,
+          });
+        }
+      },
+      onEvent: (event: RoomBroadcastEvent) => {
+        const s = get();
+        if (!s.onlineRoom || s.onlineRoom.code !== code) return;
+
+        if (event.type === 'room_sync') {
+          set({
+            onlineRoom: {
+              ...s.onlineRoom,
+              meta: event.meta,
+              opponentOnline: Boolean(event.meta.hostName),
+              error: null,
+            },
+          });
+          return;
+        }
+
+        if (event.type === 'start_draft') {
+          const m = event.meta;
+          const u1Code = makeTeamCodeFromName(m.hostName, 'HST');
+          let u2Code = makeTeamCodeFromName(m.guestName ?? 'GST', 'GST');
+          if (u2Code === u1Code) u2Code = `${u2Code.slice(0, 2)}2`;
+
+          set({
+            customDeckKeys: [],
+            onlineRoom: {
+              ...s.onlineRoom,
+              meta: m,
+              opponentOnline: true,
+            },
+          });
+          get().startNewDraft({
+            user1: { ...DEFAULT_USER1, name: m.hostName, code: u1Code },
+            user2: { ...DEFAULT_USER2, name: m.guestName ?? cleanName, code: u2Code },
+            draftMode: 'stumpverse',
+            eraFilter: m.mode === 'current_squads' ? 'single_season' : 'all_time',
+            singleSeason: 2026,
+            seed: m.seed,
+          });
+          if (event.initialRoll !== undefined) {
+            set((curr) => ({
+              stumpVerseRollByUser: {
+                ...curr.stumpVerseRollByUser,
+                1: event.initialRoll ?? null,
+              },
+            }));
+          }
+          return;
+        }
+
+        if (event.type === 'roll_update' && event.senderId !== clientId) {
+          set((curr) => ({
+            stumpVerseRollByUser: {
+              ...curr.stumpVerseRollByUser,
+              [event.slot]: event.roll,
+            },
+            retriesByUser: event.retriesByUser,
+          }));
+          return;
+        }
+
+        if (event.type === 'draft_pick' && event.senderId !== clientId) {
+          if (s.currentPickIndex !== event.pickIndex) return;
+          const player = PLAYER_MAP[event.playerId];
+          if (!player) return;
+          const activeTeam =
+            event.slot === 1 ? s.config.user1.code : s.config.user2.code;
+          const roster = s.rosters[activeTeam];
+          const updatedSquad = [...roster.squad, player];
+          const updatedRosters = {
+            ...s.rosters,
+            [activeTeam]: { ...roster, squad: updatedSquad },
+          };
+          const nextPickIndex = s.currentPickIndex + 1;
+          const nextKeys = [...s.draftedPlayerKeys, player.playerKey];
+
+          if (nextPickIndex >= TOTAL_DRAFT_PICKS) {
+            for (const c of [s.config.user1.code, s.config.user2.code]) {
+              const auto = autoSelectBestXI(updatedRosters[c].squad);
+              updatedRosters[c] = {
+                ...updatedRosters[c],
+                startingXI: auto.startingXI,
+                impactSubs: auto.impactSubs,
+                captainId: auto.captainId,
+              };
+            }
+            const schedule = generateLeagueSchedule(
+              s.config.seed,
+              s.getTeamMap()
+            );
+            set({
+              rosters: updatedRosters,
+              currentPickIndex: nextPickIndex,
+              draftedPlayerKeys: nextKeys,
+              schedule,
+              activePrepSlot: 1,
+              prepQueueSlots: [1, 2],
+              pendingMatchId: null,
+              phase: 'xi_builder',
+              onlineRoom: s.onlineRoom
+                ? {
+                    ...s.onlineRoom,
+                    meta: { ...s.onlineRoom.meta, status: 'completed' },
+                  }
+                : null,
+            });
+          } else {
+            set({
+              rosters: updatedRosters,
+              currentPickIndex: nextPickIndex,
+              draftedPlayerKeys: nextKeys,
+              stumpVerseRollByUser: {
+                ...s.stumpVerseRollByUser,
+                [event.slot]: null,
+              },
+            });
+          }
+          return;
+        }
+
+        if (event.type === 'leave_room' && event.role === 'host') {
+          set({
+            onlineRoom: {
+              ...s.onlineRoom,
+              opponentOnline: false,
+            },
+          });
+        }
+      },
+    });
+
+    activeRoomConnection = conn;
+    set({
+      phase: 'rooms',
+      pendingRoomCode: null,
+      onlineRoom: {
+        code,
+        role: 'guest',
+        mySlot: 2,
+        clientId,
+        meta: initialMeta,
+        transportMode: conn.mode,
+        connectionStatus: 'connected',
+        opponentOnline: Boolean(localSnap),
+        error: null,
+      },
+    });
+
+    if (conn.mode === 'local') {
+      void conn.send({
+        type: 'join_request',
+        guestId: clientId,
+        guestName: cleanName,
+      });
+    }
+  },
+
+  startOnlineDraft: () => {
+    const s = get();
+    if (!s.onlineRoom || s.onlineRoom.role !== 'host') return;
+    const m = s.onlineRoom.meta;
+    if (!m.guestName) return;
+
+    const u1Code = makeTeamCodeFromName(m.hostName, 'HST');
+    let u2Code = makeTeamCodeFromName(m.guestName, 'GST');
+    if (u2Code === u1Code) u2Code = `${u2Code.slice(0, 2)}2`;
+
+    const updatedMeta: OnlineRoomMeta = { ...m, status: 'drafting' };
+    saveLocalRoomSnapshot(updatedMeta);
+
+    set({
+      customDeckKeys: [],
+      onlineRoom: {
+        ...s.onlineRoom,
+        meta: updatedMeta,
+      },
+    });
+
+    get().startNewDraft({
+      user1: { ...DEFAULT_USER1, name: m.hostName, code: u1Code },
+      user2: { ...DEFAULT_USER2, name: m.guestName, code: u2Code },
+      draftMode: 'stumpverse',
+      eraFilter: m.mode === 'current_squads' ? 'single_season' : 'all_time',
+      singleSeason: 2026,
+      seed: m.seed,
+    });
+
+    const initialRoll = get().stumpVerseRollByUser[1];
+    void activeRoomConnection?.send({
+      type: 'start_draft',
+      meta: updatedMeta,
+      initialRoll,
+    });
+  },
+
+  leaveOnlineRoom: () => {
+    const s = get();
+    if (s.onlineRoom && activeRoomConnection) {
+      void activeRoomConnection.send({
+        type: 'leave_room',
+        role: s.onlineRoom.role,
+        clientId: s.onlineRoom.clientId,
+      });
+      void activeRoomConnection.disconnect();
+      activeRoomConnection = null;
+    }
+    set({ onlineRoom: null });
+  },
+
+  resetToLobby: () => {
+    get().leaveOnlineRoom();
     set({
       phase: 'setup',
       liveMatch: null,
       pendingMatchId: null,
-    }),
+    });
+  },
 }));

@@ -52,6 +52,7 @@ export default function DraftRoom() {
     draftedPlayerKeys,
     stumpVerseRollByUser,
     retriesByUser,
+    onlineRoom,
     getActiveDraftSlot,
     getEligiblePool,
     draftPlayer,
@@ -80,6 +81,8 @@ export default function DraftRoom() {
   const turfCardRef = useRef<HTMLDivElement>(null);
 
   const activeSlot = getActiveDraftSlot();
+  const isOnlineDraft = onlineRoom?.meta.status === 'drafting';
+  const isMyTurn = !isOnlineDraft || activeSlot === onlineRoom.mySlot;
   const activeExp = activeSlot === 1 ? config.user1 : config.user2;
   const displaySlot = viewSlot ?? activeSlot;
   const displayExp = displaySlot === 1 ? config.user1 : config.user2;
@@ -154,7 +157,7 @@ export default function DraftRoom() {
   );
 
   const triggerSlotRoll = useCallback(() => {
-    if (isRolling) return;
+    if (!isMyTurn || isRolling) return;
     if (activeRoll && activeRetries <= 0) return;
 
     const prefersReduced =
@@ -197,10 +200,11 @@ export default function DraftRoom() {
       }
     };
     runTick();
-  }, [isRolling, activeRoll, activeRetries, rerollStumpVerse, rollForTurn]);
+  }, [isMyTurn, isRolling, activeRoll, activeRetries, rerollStumpVerse, rollForTurn]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!isMyTurn) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -226,6 +230,7 @@ export default function DraftRoom() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    isMyTurn,
     config.draftMode,
     activeRoll,
     isRolling,
@@ -287,10 +292,17 @@ export default function DraftRoom() {
         {/* TOP DUAL-TURN HEADER BAR */}
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
-              LIVE DRAFT · PICK {userPickNum} OF {SQUAD_SIZE} (ROUND{' '}
-              {Math.min(15, Math.floor(currentPickIndex / 2) + 1)}/15)
-            </span>
+            <div className="flex items-center gap-2.5">
+              <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
+                LIVE DRAFT · PICK {userPickNum} OF {SQUAD_SIZE} (ROUND{' '}
+                {Math.min(15, Math.floor(currentPickIndex / 2) + 1)}/15)
+              </span>
+              {isOnlineDraft && onlineRoom && (
+                <span className="px-2 py-0.5 rounded border border-white/[0.08] bg-[#0d1720] text-[10px] font-mono font-bold tracking-wider text-slate-300">
+                  ROOM {onlineRoom.code}
+                </span>
+              )}
+            </div>
 
             <div className="inline-flex bg-[#0d1720] p-0.5 rounded-md border border-white/[0.08]">
               <button
@@ -335,7 +347,15 @@ export default function DraftRoom() {
                     activeSlot === 1 ? 'text-[#22e56b]' : 'text-slate-400'
                   }
                 >
-                  {activeSlot === 1
+                  {isOnlineDraft && onlineRoom
+                    ? activeSlot === 1
+                      ? onlineRoom.mySlot === 1
+                        ? 'YOUR TURN · CHOOSING...'
+                        : "OPPONENT'S TURN · CHOOSING..."
+                      : onlineRoom.mySlot === 1
+                      ? 'YOU · WAITING'
+                      : 'HOST · WAITING'
+                    : activeSlot === 1
                     ? 'CURRENT TURN · CHOOSING...'
                     : 'USER 1 · WAITING'}
                 </span>
@@ -344,7 +364,9 @@ export default function DraftRoom() {
                 </span>
               </div>
               <div className="font-semibold text-sm text-white mt-1">
-                {config.user1.name}{' '}
+                {isOnlineDraft && onlineRoom
+                  ? onlineRoom.meta.hostName
+                  : config.user1.name}{' '}
                 <span className="text-slate-400 text-xs">
                   ({config.user1.code})
                 </span>
@@ -377,7 +399,15 @@ export default function DraftRoom() {
                     activeSlot === 2 ? 'text-[#22e56b]' : 'text-slate-400'
                   }
                 >
-                  {activeSlot === 2
+                  {isOnlineDraft && onlineRoom
+                    ? activeSlot === 2
+                      ? onlineRoom.mySlot === 2
+                        ? 'YOUR TURN · CHOOSING...'
+                        : "OPPONENT'S TURN · CHOOSING..."
+                      : onlineRoom.mySlot === 2
+                      ? 'YOU · WAITING'
+                      : 'GUEST · WAITING'
+                    : activeSlot === 2
                     ? 'CURRENT TURN · CHOOSING...'
                     : 'USER 2 · WAITING'}
                 </span>
@@ -386,7 +416,9 @@ export default function DraftRoom() {
                 </span>
               </div>
               <div className="font-semibold text-sm text-white mt-1">
-                {config.user2.name}{' '}
+                {isOnlineDraft && onlineRoom
+                  ? onlineRoom.meta.guestName ?? config.user2.name
+                  : config.user2.name}{' '}
                 <span className="text-slate-400 text-xs">
                   ({config.user2.code})
                 </span>
@@ -426,12 +458,20 @@ export default function DraftRoom() {
                 )}
               </div>
 
+              {!isMyTurn && (
+                <div className="px-3 py-2 rounded-md border border-white/[0.08] bg-[#0d1720]/85 text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                  OPPONENT&apos;S TURN · CHOOSING...
+                </div>
+              )}
+
               {config.draftMode === 'stumpverse' ? (
                 <div className="flex items-center gap-1.5">
                   <button
                     onClick={triggerSlotRoll}
                     disabled={
-                      isRolling || (Boolean(activeRoll) && activeRetries <= 0)
+                      !isMyTurn ||
+                      isRolling ||
+                      (Boolean(activeRoll) && activeRetries <= 0)
                     }
                     className="px-4 py-1.5 rounded-md btn-tactile-emerald disabled:opacity-40 font-display text-lg tracking-wider flex items-center gap-1.5 cursor-pointer"
                   >
@@ -445,7 +485,7 @@ export default function DraftRoom() {
 
                   <button
                     onClick={toggleHoldFranchise}
-                    disabled={!activeRoll}
+                    disabled={!isMyTurn || !activeRoll}
                     className={`px-2.5 py-1.5 rounded-md border text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-snappy ${
                       activeRoll?.holdFranchise
                         ? 'bg-[#22e56b]/15 border-[#22e56b] text-[#22e56b]'
@@ -462,7 +502,7 @@ export default function DraftRoom() {
 
                   <button
                     onClick={toggleHoldSeason}
-                    disabled={!activeRoll}
+                    disabled={!isMyTurn || !activeRoll}
                     className={`px-2.5 py-1.5 rounded-md border text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-snappy ${
                       activeRoll?.holdSeason
                         ? 'bg-[#22e56b]/15 border-[#22e56b] text-[#22e56b]'
@@ -509,10 +549,10 @@ export default function DraftRoom() {
                 return (
                   <button
                     key={p.id}
-                    disabled={!check.ok || isRolling}
+                    disabled={!isMyTurn || !check.ok || isRolling}
                     onClick={() => handlePick(p)}
                     className={`w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-3 transition-snappy ${
-                      isTaken || osBlocked
+                      isTaken || osBlocked || !isMyTurn
                         ? 'opacity-45 cursor-not-allowed'
                         : 'hover:bg-white/[0.03] cursor-pointer'
                     }`}
@@ -689,13 +729,15 @@ export default function DraftRoom() {
             {/* Subtle Actions Tucked Cleanly Underneath */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
               <div className="flex items-center gap-2">
-                <button
-                  onClick={autoDraftRemaining}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#0d1720]/85 hover:bg-white/[0.06] border border-white/[0.08] text-[10px] font-bold text-slate-300 cursor-pointer"
-                >
-                  <FastForward className="w-3 h-3 text-[#22e56b] stroke-[1.5]" />
-                  AUTO-PICK REST
-                </button>
+                {!isOnlineDraft && (
+                  <button
+                    onClick={autoDraftRemaining}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#0d1720]/85 hover:bg-white/[0.06] border border-white/[0.08] text-[10px] font-bold text-slate-300 cursor-pointer"
+                  >
+                    <FastForward className="w-3 h-3 text-[#22e56b] stroke-[1.5]" />
+                    AUTO-PICK REST
+                  </button>
+                )}
                 <button
                   onClick={() => setPhase('xi_builder')}
                   disabled={squad.length < 11}

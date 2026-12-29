@@ -13,6 +13,7 @@ export default function TopBar() {
 
   const tabs: Array<{ id: GamePhase; label: string; enabled: boolean }> = [
     { id: 'draft', label: 'DRAFT', enabled: true },
+    { id: 'rooms', label: 'ONLINE', enabled: true },
     { id: 'free_mode', label: 'FREE MODE', enabled: true },
     { id: 'quick_match', label: 'QUICK MATCH', enabled: true },
     { id: 'season', label: 'SEASON', enabled: seasonReady },
