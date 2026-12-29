@@ -1,26 +1,205 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --background: #070d12;
+  --surface: #0d1720;
+  --surface-elevated: #111e2a;
+  --border-crisp: rgba(255, 255, 255, 0.08);
+  --accent-emerald: #22e56b;
+  --foreground: #f1f5f9;
 }
 
 body {
-  background: var(--background);
+  background-color: var(--background);
+  background-image:
+    linear-gradient(125deg, rgba(255, 255, 255, 0.025) 0%, transparent 38%),
+    linear-gradient(235deg, rgba(34, 229, 107, 0.02) 0%, transparent 42%);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+  font-feature-settings: "tnum" on, "lnum" on;
+  position: relative;
+}
+
+/* Ultra-subtle tactile surface grain */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9999;
+  opacity: 0.025;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+.font-display {
+  font-family: var(--font-display), Impact, sans-serif;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.transition-snappy {
+  transition-property: transform, opacity, background-color, border-color, width;
+  transition-duration: 200ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Tactile chunky emerald ROLL button (matte, no neon halo) */
+.btn-tactile-emerald {
+  background-color: #22e56b;
+  color: #070d12;
+  box-shadow: 0 4px 0 #129c46;
+  transition: transform 0.08s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.08s cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 0.15s ease;
+}
+
+.btn-tactile-emerald:hover:not(:disabled) {
+  background-color: #2df076;
+}
+
+.btn-tactile-emerald:active:not(:disabled) {
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 #129c46;
+}
+
+/* Micro-animations */
+@keyframes cardSlam {
+  0% {
+    transform: scale(1.06);
+    border-color: #22e56b;
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes stampSlap {
+  0% {
+    transform: scale(1.18) rotate(-6deg);
+    opacity: 0.45;
+  }
+  100% {
+    transform: scale(1) rotate(-3deg);
+    opacity: 1;
+  }
+}
+
+@keyframes wicketShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-4px); }
+  40% { transform: translateX(4px); }
+  60% { transform: translateX(-3px); }
+  80% { transform: translateX(3px); }
+}
+
+@keyframes sixPop {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.08); color: #22e56b; }
+  100% { transform: scale(1); }
+}
+
+@keyframes fowSlide {
+  0% { opacity: 0; transform: translateY(-6px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+.animate-card-slam {
+  animation: cardSlam 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-stamp-slap {
+  animation: stampSlap 0.18s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-wicket-shake {
+  animation: wicketShake 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.animate-six-pop {
+  animation: sixPop 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.animate-fow-slide {
+  animation: fowSlide 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.legend-card {
+  border-color: rgba(245, 158, 11, 0.55) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-card-slam,
+  .animate-stamp-slap,
+  .animate-wicket-shake,
+  .animate-six-pop,
+  .animate-fow-slide {
+    animation: none !important;
+  }
+  .btn-tactile-emerald:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+/* Tilted stamped rubber badges */
+.stamp-taken {
+  transform: rotate(-3deg);
+  border: 1.5px solid #ef4444;
+  color: #ef4444;
+  background-color: rgba(239, 68, 68, 0.1);
+  letter-spacing: 0.08em;
+}
+
+.stamp-oscap {
+  transform: rotate(-3deg);
+  border: 1.5px solid #f59e0b;
+  color: #fbbf24;
+  background-color: rgba(13, 23, 32, 0.92);
+  letter-spacing: 0.06em;
+}
+
+/* Realistic vertical striped dark-green cricket turf with chalk markings */
+.cricket-turf {
+  position: relative;
+  background-color: #082014;
+  background-image:
+    linear-gradient(
+      to bottom,
+      transparent 49.5%,
+      rgba(255, 255, 255, 0.06) 49.5%,
+      rgba(255, 255, 255, 0.06) 50.5%,
+      transparent 50.5%
+    ),
+    repeating-linear-gradient(
+      90deg,
+      rgba(34, 229, 107, 0.06) 0px,
+      rgba(34, 229, 107, 0.06) 44px,
+      rgba(6, 78, 59, 0.05) 44px,
+      rgba(6, 78, 59, 0.05) 88px
+    );
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 0 0 6px rgba(8, 32, 20, 0.75),
+    inset 0 0 0 7px rgba(255, 255, 255, 0.08);
+}
+
+/* Horizontal pitch strip */
+.pitch-strip {
+  background: linear-gradient(180deg, #b89f6f 0%, #c9b07d 50%, #b09563 100%);
+  box-shadow: inset 0 0 14px rgba(0, 0, 0, 0.35);
+}
+
+/* Custom dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #070d12;
+}
+::-webkit-scrollbar-thumb {
+  background: #1e2d3d;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #2f455c;
 }

@@ -1,0 +1,21 @@
+[
+  { "season": 2008, "avgStrikeRate": 124.5, "avgEconomy": 7.85, "avgBoundaryPct": 16.2, "avgRunsPerOver": 7.95 },
+  { "season": 2009, "avgStrikeRate": 116.8, "avgEconomy": 7.22, "avgBoundaryPct": 13.8, "avgRunsPerOver": 7.30 },
+  { "season": 2010, "avgStrikeRate": 124.2, "avgEconomy": 7.72, "avgBoundaryPct": 15.9, "avgRunsPerOver": 7.80 },
+  { "season": 2011, "avgStrikeRate": 120.4, "avgEconomy": 7.45, "avgBoundaryPct": 14.9, "avgRunsPerOver": 7.52 },
+  { "season": 2012, "avgStrikeRate": 121.1, "avgEconomy": 7.50, "avgBoundaryPct": 15.1, "avgRunsPerOver": 7.58 },
+  { "season": 2013, "avgStrikeRate": 120.6, "avgEconomy": 7.42, "avgBoundaryPct": 14.8, "avgRunsPerOver": 7.49 },
+  { "season": 2014, "avgStrikeRate": 126.9, "avgEconomy": 7.88, "avgBoundaryPct": 16.4, "avgRunsPerOver": 7.96 },
+  { "season": 2015, "avgStrikeRate": 127.8, "avgEconomy": 8.05, "avgBoundaryPct": 16.7, "avgRunsPerOver": 8.12 },
+  { "season": 2016, "avgStrikeRate": 128.4, "avgEconomy": 8.02, "avgBoundaryPct": 16.8, "avgRunsPerOver": 8.10 },
+  { "season": 2017, "avgStrikeRate": 129.1, "avgEconomy": 8.15, "avgBoundaryPct": 17.0, "avgRunsPerOver": 8.22 },
+  { "season": 2018, "avgStrikeRate": 133.2, "avgEconomy": 8.38, "avgBoundaryPct": 17.9, "avgRunsPerOver": 8.46 },
+  { "season": 2019, "avgStrikeRate": 131.5, "avgEconomy": 8.26, "avgBoundaryPct": 17.4, "avgRunsPerOver": 8.35 },
+  { "season": 2020, "avgStrikeRate": 129.8, "avgEconomy": 8.12, "avgBoundaryPct": 17.1, "avgRunsPerOver": 8.20 },
+  { "season": 2021, "avgStrikeRate": 126.4, "avgEconomy": 7.92, "avgBoundaryPct": 16.2, "avgRunsPerOver": 7.98 },
+  { "season": 2022, "avgStrikeRate": 131.9, "avgEconomy": 8.32, "avgBoundaryPct": 17.6, "avgRunsPerOver": 8.40 },
+  { "season": 2023, "avgStrikeRate": 138.4, "avgEconomy": 8.85, "avgBoundaryPct": 19.1, "avgRunsPerOver": 8.95 },
+  { "season": 2024, "avgStrikeRate": 146.2, "avgEconomy": 9.42, "avgBoundaryPct": 20.8, "avgRunsPerOver": 9.54 },
+  { "season": 2025, "avgStrikeRate": 144.8, "avgEconomy": 9.28, "avgBoundaryPct": 20.4, "avgRunsPerOver": 9.40 },
+  { "season": 2026, "avgStrikeRate": 145.5, "avgEconomy": 9.35, "avgBoundaryPct": 20.6, "avgRunsPerOver": 9.46 }
+]
