@@ -382,6 +382,12 @@ export default function LiveMatchModal() {
         </div>
 
         <div className="p-5 space-y-4">
+          {isOnline1v1 && onlineRoom && !onlineRoom.opponentOnline && (
+            <div className="text-xs text-amber-300 border border-amber-400/35 bg-amber-500/[0.06] rounded-md px-3.5 py-2">
+              Opponent disconnected · waiting to reconnect...
+            </div>
+          )}
+
           {/* Rolling Animated Scoreboard */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div

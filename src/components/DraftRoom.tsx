@@ -327,6 +327,12 @@ export default function DraftRoom() {
             </button>
           </div>
 
+          {!onlineRoom.opponentOnline && (
+            <div className="text-xs text-amber-300 border border-amber-400/35 bg-amber-500/[0.06] rounded-md px-3.5 py-2">
+              Opponent disconnected · waiting to reconnect...
+            </div>
+          )}
+
           {/* Venue & Pitch Strip */}
           <div className="bg-[#0d1720]/85 border border-white/[0.08] rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
@@ -478,6 +484,12 @@ export default function DraftRoom() {
       )}
 
       <div className="max-w-7xl mx-auto space-y-6">
+        {isOnlineDraft && onlineRoom && !onlineRoom.opponentOnline && (
+          <div className="text-xs text-amber-300 border border-amber-400/35 bg-amber-500/[0.06] rounded-md px-3.5 py-2">
+            Opponent disconnected · waiting to reconnect...
+          </div>
+        )}
+
         {/* TOP DUAL-TURN HEADER BAR */}
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -539,7 +551,7 @@ export default function DraftRoom() {
                   {isOnlineDraft && onlineRoom
                     ? activeSlot === 1
                       ? onlineRoom.mySlot === 1
-                        ? 'YOUR TURN · CHOOSING...'
+                        ? `YOUR TURN · ${activeRetries} ${activeRetries === 1 ? 'ROLL' : 'ROLLS'} LEFT`
                         : "OPPONENT'S TURN · CHOOSING..."
                       : onlineRoom.mySlot === 1
                       ? 'YOU · WAITING'
@@ -591,7 +603,7 @@ export default function DraftRoom() {
                   {isOnlineDraft && onlineRoom
                     ? activeSlot === 2
                       ? onlineRoom.mySlot === 2
-                        ? 'YOUR TURN · CHOOSING...'
+                        ? `YOUR TURN · ${activeRetries} ${activeRetries === 1 ? 'ROLL' : 'ROLLS'} LEFT`
                         : "OPPONENT'S TURN · CHOOSING..."
                       : onlineRoom.mySlot === 2
                       ? 'YOU · WAITING'

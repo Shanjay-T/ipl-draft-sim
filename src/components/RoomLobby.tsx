@@ -90,6 +90,12 @@ export default function RoomLobby() {
             </div>
           )}
 
+          {onlineRoom.error && (
+            <div className="text-xs text-[#ef4444] border border-[#ef4444]/40 bg-[#ef4444]/[0.06] rounded-md px-3.5 py-2.5">
+              {onlineRoom.error}
+            </div>
+          )}
+
           {/* Room Code + Copy Actions */}
           <div className="bg-[#0d1720]/85 border border-white/[0.08] rounded-lg p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-5">
             <div>

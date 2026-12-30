@@ -143,6 +143,14 @@ export interface OnlineRoomSession {
 }
 
 let activeRoomConnection: RoomConnection | null = null;
+let joinRetryInterval: ReturnType<typeof setInterval> | null = null;
+
+function clearJoinRetry(): void {
+  if (joinRetryInterval) {
+    clearInterval(joinRetryInterval);
+    joinRetryInterval = null;
+  }
+}
 
 function makeTeamCodeFromName(name: string, fallback: string): string {
   const clean = name.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -560,12 +568,23 @@ function handleSharedOnlineEvent(
   if (!s.onlineRoom) return false;
 
   if (event.type === 'roll_update' && event.senderId !== clientId) {
+    if (
+      event.pickIndex !== s.currentPickIndex ||
+      event.slot !== s.getActiveDraftSlot()
+    ) {
+      return true;
+    }
+    const clampRetry = (n: number) =>
+      Math.max(0, Math.min(MAX_ROLLS_PER_PICK, n));
     set((curr) => ({
       stumpVerseRollByUser: {
         ...curr.stumpVerseRollByUser,
         [event.slot]: event.roll,
       },
-      retriesByUser: event.retriesByUser,
+      retriesByUser: {
+        1: clampRetry(event.retriesByUser[1]),
+        2: clampRetry(event.retriesByUser[2]),
+      },
     }));
     return true;
   }
@@ -722,6 +741,8 @@ function handleSharedOnlineEvent(
         onlineFaceOff: null,
         currentPickIndex: 0,
         draftedPlayerKeys: [],
+        stumpVerseRollByUser: { 1: null, 2: null },
+        retriesByUser: { 1: MAX_ROLLS_PER_PICK, 2: MAX_ROLLS_PER_PICK },
         onlineRoom: {
           ...s.onlineRoom,
           meta: updatedMeta,
@@ -1073,6 +1094,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       void activeRoomConnection.send({
         type: 'roll_update',
         slot: nextSlot,
+        pickIndex: nextPickIndex,
         roll: nextRoll,
         retriesByUser: nextRetries,
         senderId,
@@ -1125,6 +1147,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       void activeRoomConnection.send({
         type: 'roll_update',
         slot,
+        pickIndex: s.currentPickIndex,
         roll,
         retriesByUser: s.retriesByUser,
         senderId: s.onlineRoom.clientId,
@@ -1158,6 +1181,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       void activeRoomConnection.send({
         type: 'roll_update',
         slot,
+        pickIndex: s.currentPickIndex,
         roll,
         retriesByUser: nextRetries,
         senderId: s.onlineRoom.clientId,
@@ -1184,6 +1208,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       void activeRoomConnection.send({
         type: 'roll_update',
         slot,
+        pickIndex: s.currentPickIndex,
         roll: updated,
         retriesByUser: s.retriesByUser,
         senderId: s.onlineRoom.clientId,
@@ -1210,6 +1235,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       void activeRoomConnection.send({
         type: 'roll_update',
         slot,
+        pickIndex: s.currentPickIndex,
         roll: updated,
         retriesByUser: s.retriesByUser,
         senderId: s.onlineRoom.clientId,
@@ -1656,6 +1682,7 @@ export const useGameStore = create<GameState>((set, get) => ({
     set({ pendingRoomCode: code ? sanitizeRoomCode(code) : null }),
 
   createOnlineRoom: (hostName, mode) => {
+    clearJoinRetry();
     if (activeRoomConnection) {
       void activeRoomConnection.disconnect();
       activeRoomConnection = null;
@@ -1691,11 +1718,18 @@ export const useGameStore = create<GameState>((set, get) => ({
       },
       onPresenceChange: (peers) => {
         const hasGuest = peers.some((p) => p.role === 'guest');
+        const curr = get();
         set((s) =>
           s.onlineRoom?.code === code
             ? { onlineRoom: { ...s.onlineRoom, opponentOnline: hasGuest } }
             : s
         );
+        if (hasGuest && curr.onlineRoom?.code === code && curr.onlineRoom.meta.guestName) {
+          void activeRoomConnection?.send({
+            type: 'room_sync',
+            meta: curr.onlineRoom.meta,
+          });
+        }
       },
       onEvent: (event: RoomBroadcastEvent) => {
         const s = get();
@@ -1760,6 +1794,7 @@ export const useGameStore = create<GameState>((set, get) => ({
   },
 
   joinOnlineRoom: (guestName, rawCode) => {
+    clearJoinRetry();
     const code = sanitizeRoomCode(rawCode);
     if (code.length !== 6) {
       set((s) =>
@@ -1776,6 +1811,7 @@ export const useGameStore = create<GameState>((set, get) => ({
     const cleanName = guestName.trim() || 'Guest';
     const clientId = getOrCreateClientId();
     const localSnap = loadLocalRoomSnapshot(code);
+    let handshakeConfirmed = Boolean(localSnap);
 
     const initialMeta: OnlineRoomMeta = localSnap
       ? { ...localSnap, guestId: clientId, guestName: cleanName }
@@ -1790,6 +1826,14 @@ export const useGameStore = create<GameState>((set, get) => ({
           guestName: cleanName,
         };
 
+    const sendJoin = () => {
+      void activeRoomConnection?.send({
+        type: 'join_request',
+        guestId: clientId,
+        guestName: cleanName,
+      });
+    };
+
     const conn = connectToRoom({
       code,
       clientId,
@@ -1802,11 +1846,7 @@ export const useGameStore = create<GameState>((set, get) => ({
             : s
         );
         if (connectionStatus === 'connected') {
-          void activeRoomConnection?.send({
-            type: 'join_request',
-            guestId: clientId,
-            guestName: cleanName,
-          });
+          sendJoin();
         }
       },
       onPresenceChange: (peers) => {
@@ -1817,11 +1857,7 @@ export const useGameStore = create<GameState>((set, get) => ({
             : s
         );
         if (hasHost) {
-          void activeRoomConnection?.send({
-            type: 'join_request',
-            guestId: clientId,
-            guestName: cleanName,
-          });
+          sendJoin();
         }
       },
       onEvent: (event: RoomBroadcastEvent) => {
@@ -1831,6 +1867,8 @@ export const useGameStore = create<GameState>((set, get) => ({
         if (handleSharedOnlineEvent(event, clientId, get, set)) return;
 
         if (event.type === 'room_sync') {
+          handshakeConfirmed = true;
+          clearJoinRetry();
           set({
             onlineRoom: {
               ...s.onlineRoom,
@@ -1843,6 +1881,8 @@ export const useGameStore = create<GameState>((set, get) => ({
         }
 
         if (event.type === 'start_draft') {
+          handshakeConfirmed = true;
+          clearJoinRetry();
           const m = event.meta;
           const u1Code = makeTeamCodeFromName(m.hostName, 'HST');
           let u2Code = makeTeamCodeFromName(m.guestName ?? 'GST', 'GST');
@@ -1906,12 +1946,34 @@ export const useGameStore = create<GameState>((set, get) => ({
     });
 
     if (conn.mode === 'local') {
-      void conn.send({
-        type: 'join_request',
-        guestId: clientId,
-        guestName: cleanName,
-      });
+      sendJoin();
     }
+
+    let attempts = 0;
+    joinRetryInterval = setInterval(() => {
+      const curr = get();
+      if (!curr.onlineRoom || curr.onlineRoom.code !== code || handshakeConfirmed) {
+        clearJoinRetry();
+        return;
+      }
+      attempts += 1;
+      if (attempts >= 5) {
+        clearJoinRetry();
+        set((s) =>
+          s.onlineRoom?.code === code && !handshakeConfirmed
+            ? {
+                onlineRoom: {
+                  ...s.onlineRoom,
+                  opponentOnline: false,
+                  error: 'Room not found or host is offline.',
+                },
+              }
+            : s
+        );
+        return;
+      }
+      sendJoin();
+    }, 1000);
   },
 
   startOnlineDraft: () => {
@@ -2074,6 +2136,8 @@ export const useGameStore = create<GameState>((set, get) => ({
         onlineFaceOff: null,
         currentPickIndex: 0,
         draftedPlayerKeys: [],
+        stumpVerseRollByUser: { 1: null, 2: null },
+        retriesByUser: { 1: MAX_ROLLS_PER_PICK, 2: MAX_ROLLS_PER_PICK },
         onlineRoom: {
           ...s.onlineRoom,
           meta: updatedMeta,
@@ -2143,6 +2207,7 @@ export const useGameStore = create<GameState>((set, get) => ({
     })),
 
   leaveOnlineRoom: () => {
+    clearJoinRetry();
     const s = get();
     if (s.onlineRoom && activeRoomConnection) {
       void activeRoomConnection.send({

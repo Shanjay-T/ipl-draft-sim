@@ -25,6 +25,7 @@ export type RoomBroadcastEvent =
   | {
       type: 'roll_update';
       slot: 1 | 2;
+      pickIndex: number;
       roll: StumpVerseRoll | null;
       retriesByUser: Record<1 | 2, number>;
       senderId: string;
@@ -163,7 +164,15 @@ export interface ConnectRoomOptions {
   onConnectionStatus?: (status: 'connected' | 'reconnecting' | 'disconnected') => void;
 }
 
+let activeGlobalConnection: RoomConnection | null = null;
+
 export function connectToRoom(opts: ConnectRoomOptions): RoomConnection {
+  if (activeGlobalConnection) {
+    void activeGlobalConnection.disconnect();
+    activeGlobalConnection = null;
+  }
+
+  let disposed = false;
   const supabase = getSupabaseClient();
 
   if (supabase) {
@@ -176,13 +185,13 @@ export function connectToRoom(opts: ConnectRoomOptions): RoomConnection {
     });
 
     channel.on('broadcast', { event: 'room_event' }, ({ payload }) => {
-      if (payload) {
+      if (!disposed && payload) {
         opts.onEvent(payload as RoomBroadcastEvent);
       }
     });
 
     channel.on('presence', { event: 'sync' }, () => {
-      if (!opts.onPresenceChange) return;
+      if (disposed || !opts.onPresenceChange) return;
       const state = channel.presenceState<{
         clientId: string;
         role: RoomRole;
@@ -199,6 +208,7 @@ export function connectToRoom(opts: ConnectRoomOptions): RoomConnection {
     });
 
     channel.subscribe(async (status) => {
+      if (disposed) return;
       if (status === 'SUBSCRIBED') {
         opts.onConnectionStatus?.('connected');
         await channel.track({
@@ -213,9 +223,10 @@ export function connectToRoom(opts: ConnectRoomOptions): RoomConnection {
       }
     });
 
-    return {
+    const conn: RoomConnection = {
       mode: 'supabase',
       send: async (event) => {
+        if (disposed) return;
         await channel.send({
           type: 'broadcast',
           event: 'room_event',
@@ -223,6 +234,11 @@ export function connectToRoom(opts: ConnectRoomOptions): RoomConnection {
         });
       },
       disconnect: async () => {
+        if (disposed) return;
+        disposed = true;
+        if (activeGlobalConnection === conn) {
+          activeGlobalConnection = null;
+        }
         try {
           await channel.untrack();
         } catch {
@@ -231,6 +247,8 @@ export function connectToRoom(opts: ConnectRoomOptions): RoomConnection {
         await supabase.removeChannel(channel);
       },
     };
+    activeGlobalConnection = conn;
+    return conn;
   }
 
   // Graceful Local Fallback via BroadcastChannel (syncs across browser tabs)
@@ -241,6 +259,7 @@ export function connectToRoom(opts: ConnectRoomOptions): RoomConnection {
 
   if (bc) {
     bc.onmessage = (msg) => {
+      if (disposed) return;
       const data = msg.data as { senderId?: string; event?: RoomBroadcastEvent };
       if (!data?.event || data.senderId === opts.clientId) return;
       opts.onEvent(data.event);
@@ -248,12 +267,15 @@ export function connectToRoom(opts: ConnectRoomOptions): RoomConnection {
   }
 
   queueMicrotask(() => {
-    opts.onConnectionStatus?.('connected');
+    if (!disposed) {
+      opts.onConnectionStatus?.('connected');
+    }
   });
 
-  return {
+  const conn: RoomConnection = {
     mode: 'local',
     send: async (event) => {
+      if (disposed) return;
       if (
         event.type === 'room_sync' ||
         event.type === 'start_draft'
@@ -263,7 +285,14 @@ export function connectToRoom(opts: ConnectRoomOptions): RoomConnection {
       bc?.postMessage({ senderId: opts.clientId, event });
     },
     disconnect: async () => {
+      if (disposed) return;
+      disposed = true;
+      if (activeGlobalConnection === conn) {
+        activeGlobalConnection = null;
+      }
       bc?.close();
     },
   };
+  activeGlobalConnection = conn;
+  return conn;
 }

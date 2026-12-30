@@ -6,6 +6,7 @@ import {
   autoSelectBestXI,
   canDraftPlayer,
   getSnakeDraftTeam,
+  MAX_ROLLS_PER_PICK,
   validateMatchdaySheet,
 } from '@/lib/engine/draft';
 import {
@@ -619,5 +620,67 @@ describe('Match Engine, Current Squads & Impact Player Rules', () => {
     expect(useGameStore.getState().schedule.length).toBe(beforeScheduleLen);
     expect(Object.keys(useGameStore.getState().accumulators).length).toBe(beforeAccLen);
     useGameStore.getState().closeQuickMatch();
+  });
+
+  it('resets rolls to 3 per pick after each draft pick in useGameStore', () => {
+    const store = useGameStore.getState();
+    store.startNewDraft({ draftMode: 'stumpverse', eraFilter: 'all_time', seed: 777111 });
+
+    expect(MAX_ROLLS_PER_PICK).toBe(3);
+    expect(useGameStore.getState().retriesByUser).toEqual({ 1: 3, 2: 3 });
+
+    // Exhaust all 3 rolls on turn 1
+    useGameStore.getState().rerollStumpVerse();
+    useGameStore.getState().rerollStumpVerse();
+    useGameStore.getState().rerollStumpVerse();
+    expect(useGameStore.getState().retriesByUser[1]).toBe(0);
+
+    // 4th reroll should be ignored
+    const rollBeforeBlocked = useGameStore.getState().stumpVerseRollByUser[1];
+    useGameStore.getState().rerollStumpVerse();
+    expect(useGameStore.getState().retriesByUser[1]).toBe(0);
+    expect(useGameStore.getState().stumpVerseRollByUser[1]).toEqual(rollBeforeBlocked);
+
+    // Pick a player from the rolled squad -> turn swaps to User 2 and resets rolls to 3
+    const activeRoll = useGameStore.getState().stumpVerseRollByUser[1]!;
+    const candidate = useGameStore
+      .getState()
+      .getEligiblePool()
+      .find(
+        (p) =>
+          p.franchiseCode === activeRoll.franchiseCode &&
+          p.season === activeRoll.season
+      )!;
+    const res = useGameStore.getState().draftPlayer(candidate.id);
+    expect(res.ok).toBe(true);
+    expect(useGameStore.getState().getActiveDraftSlot()).toBe(2);
+    expect(useGameStore.getState().retriesByUser).toEqual({ 1: 3, 2: 3 });
+  });
+
+  it('produces identical ball-by-ball 1v1 simulation for Host and Guest with the same matchSeed', () => {
+    const rosters = buildTestRosters();
+    const match: ScheduledMatch = {
+      id: 'online_1v1_TEST01_424242',
+      matchNumber: 1,
+      stage: 'league',
+      homeTeam: 'CSK',
+      awayTeam: 'MI',
+      venue: 'Wankhede Stadium',
+      conditions: { pitch: 'Flat deck', weather: 'Clear', timeSlot: 'Night • Dew' },
+      status: 'live',
+    };
+
+    const hostSim = simulateToMatchEnd(
+      createLiveMatchState(match, rosters, PLAYER_MAP, {}, { CSK: 'normal', MI: 'normal' }, 424242, 'CSK', false)
+    );
+    const guestSim = simulateToMatchEnd(
+      createLiveMatchState(match, rosters, PLAYER_MAP, {}, { CSK: 'normal', MI: 'normal' }, 424242, 'CSK', false)
+    );
+
+    expect(hostSim.ballLog).toEqual(guestSim.ballLog);
+    expect(hostSim.innings1.overByOverRuns).toEqual(guestSim.innings1.overByOverRuns);
+    expect(hostSim.innings2?.overByOverRuns).toEqual(guestSim.innings2?.overByOverRuns);
+    expect(hostSim.match.winner).toBe(guestSim.match.winner);
+    expect(hostSim.match.marginText).toBe(guestSim.match.marginText);
   });
 });
