@@ -8,17 +8,21 @@ import {
   Download,
   FastForward,
   Lock,
+  LogOut,
+  Play,
   Search,
   Shirt,
   Sliders,
   Unlock,
   X,
 } from 'lucide-react';
-import { ALL_FRANCHISE_CODES } from '@/data/franchises';
+import { ACTIVE_FRANCHISES, ALL_FRANCHISE_CODES } from '@/data/franchises';
+import LiveMatchModal from '@/components/LiveMatchModal';
 import {
   canDraftPlayer,
   computeSquadBalance,
   MAX_OVERSEAS_SQUAD,
+  MAX_ROLLS_PER_PICK,
   SQUAD_SIZE,
 } from '@/lib/engine/draft';
 import { resolvePlayerPhaseSplits } from '@/lib/engine/simulate';
@@ -53,6 +57,7 @@ export default function DraftRoom() {
     stumpVerseRollByUser,
     retriesByUser,
     onlineRoom,
+    onlineFaceOff,
     getActiveDraftSlot,
     getEligiblePool,
     draftPlayer,
@@ -64,6 +69,9 @@ export default function DraftRoom() {
     setDifficulty,
     setCaptain,
     setPhase,
+    setOnlineFaceOffVenue,
+    startOnline1v1Match,
+    leaveOnlineRoom,
   } = useGameStore();
 
   const [search, setSearch] = useState('');
@@ -280,6 +288,187 @@ export default function DraftRoom() {
 
   const shownRoll = slotPreview ?? activeRoll;
 
+  if (onlineRoom?.meta.status === 'face_off' && onlineFaceOff) {
+    const hostRoster = rosters[config.user1.code];
+    const guestRoster = rosters[config.user2.code];
+    const hostXI = (hostRoster?.startingXI ?? [])
+      .map((id) => hostRoster?.squad.find((p) => p.id === id))
+      .filter((p): p is PlayerSeason => Boolean(p));
+    const guestXI = (guestRoster?.startingXI ?? [])
+      .map((id) => guestRoster?.squad.find((p) => p.id === id))
+      .filter((p): p is PlayerSeason => Boolean(p));
+
+    const avgRating = (list: PlayerSeason[], key: 'batting' | 'bowling') =>
+      list.length > 0
+        ? Math.round(
+            list.reduce((acc, p) => acc + p.ratings[key], 0) / list.length
+          )
+        : 0;
+
+    return (
+      <div className="min-h-[calc(100vh-3.5rem)] text-slate-100 px-4 sm:px-8 py-8">
+        <LiveMatchModal />
+        <div className="max-w-5xl mx-auto space-y-6">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1">
+              <div className="text-[10px] font-bold uppercase tracking-widest text-[#22e56b]">
+                ONLINE 1V1 · ROOM {onlineRoom.code}
+              </div>
+              <h1 className="font-display text-4xl sm:text-5xl tracking-wide text-white uppercase">
+                1V1 FACE-OFF
+              </h1>
+            </div>
+            <button
+              onClick={leaveOnlineRoom}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#0d1720] hover:bg-white/[0.06] border border-white/[0.08] text-[11px] font-bold tracking-wider text-slate-300 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 stroke-[1.5]" />
+              LEAVE ROOM
+            </button>
+          </div>
+
+          {/* Venue & Pitch Strip */}
+          <div className="bg-[#0d1720]/85 border border-white/[0.08] rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
+                VENUE &amp; CONDITIONS
+              </div>
+              <div className="text-sm font-semibold text-white mt-0.5">
+                {onlineFaceOff.venueName}{' '}
+                <span className="text-slate-400 font-normal">
+                  · {onlineFaceOff.conditions.pitch} ·{' '}
+                  {onlineFaceOff.conditions.timeSlot}
+                </span>
+              </div>
+            </div>
+
+            {onlineRoom.role === 'host' && (
+              <select
+                value={onlineFaceOff.venueId}
+                onChange={(e) => setOnlineFaceOffVenue(e.target.value)}
+                className="bg-[#070d12] border border-white/[0.12] rounded-md px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-[#22e56b]"
+              >
+                {ACTIVE_FRANCHISES.map((f) => (
+                  <option key={f.code} value={f.code}>
+                    {f.homeVenue} ({f.pitchBias.toUpperCase()})
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          {/* 2-Column Host XI vs Guest XI */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            {[
+              {
+                label: 'HOST XI',
+                name: onlineRoom.meta.hostName,
+                code: config.user1.code,
+                xi: hostXI,
+                captainId: hostRoster?.captainId,
+                isYou: onlineRoom.mySlot === 1,
+              },
+              {
+                label: 'GUEST XI',
+                name: onlineRoom.meta.guestName ?? config.user2.name,
+                code: config.user2.code,
+                xi: guestXI,
+                captainId: guestRoster?.captainId,
+                isYou: onlineRoom.mySlot === 2,
+              },
+            ].map((side) => (
+              <div
+                key={side.label}
+                className="bg-[#0d1720]/85 border border-white/[0.08] rounded-lg overflow-hidden"
+              >
+                <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
+                      {side.label} {side.isYou ? '· YOU' : ''}
+                    </div>
+                    <div className="text-base font-bold text-white mt-0.5">
+                      {side.name}{' '}
+                      <span className="text-xs font-normal text-slate-400">
+                        ({side.code})
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-3 text-right tabular-nums">
+                    <div>
+                      <div className="text-xs font-bold text-[#22e56b]">
+                        {avgRating(side.xi, 'batting')}
+                      </div>
+                      <div className="text-[8px] font-bold uppercase text-slate-500">
+                        BAT
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs font-bold text-[#f59e0b]">
+                        {avgRating(side.xi, 'bowling')}
+                      </div>
+                      <div className="text-[8px] font-bold uppercase text-slate-500">
+                        BWL
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="divide-y divide-white/[0.05]">
+                  {side.xi.map((p, idx) => {
+                    const isCap = side.captainId === p.id;
+                    return (
+                      <div
+                        key={p.id}
+                        className="px-4 py-2 flex items-center justify-between text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-4 text-[10px] font-mono text-slate-500 tabular-nums">
+                            {idx + 1}.
+                          </span>
+                          <span className="font-semibold text-white truncate">
+                            {p.name}
+                          </span>
+                          {isCap && (
+                            <span className="px-1 py-0.5 rounded bg-[#f59e0b] text-[#070d12] text-[9px] font-black">
+                              C
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 shrink-0 tabular-nums">
+                          {p.role} · {p.isOverseas ? 'OS' : 'IND'}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Action Footer */}
+          <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-white/[0.08]">
+            <div className="text-xs text-slate-400">
+              Deterministic seeded 20-over T20 · Synced live on both screens
+            </div>
+            {onlineRoom.role === 'host' ? (
+              <button
+                onClick={() => startOnline1v1Match()}
+                className="inline-flex items-center gap-2 px-6 py-2.5 rounded-md btn-tactile-emerald font-display text-xl tracking-wider cursor-pointer"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                START 1V1 MATCH
+              </button>
+            ) : (
+              <div className="text-xs font-bold uppercase tracking-widest text-slate-300">
+                Waiting for {onlineRoom.meta.hostName} to start the match...
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-[calc(100vh-3.5rem)] text-slate-100 px-4 sm:px-8 py-6 pb-20 lg:pb-8">
       {errorToast && (
@@ -453,7 +642,7 @@ export default function DraftRoom() {
                 </div>
                 {config.draftMode === 'stumpverse' && (
                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 tabular-nums">
-                    RETRIES: {activeRetries}/3
+                    ROLLS: {activeRetries}/{MAX_ROLLS_PER_PICK}
                   </span>
                 )}
               </div>

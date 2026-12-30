@@ -11,6 +11,7 @@ import {
   EraFilter,
   ExpansionTeamConfig,
   FranchiseInfo,
+  MatchConditions,
   MatchTactic,
   PlayerSeasonAccumulator,
   ResultMode,
@@ -34,11 +35,13 @@ import {
   sanitizeRoomCode,
   saveLocalRoomSnapshot,
 } from '@/lib/realtime/roomClient';
+import { createSeededRng } from '@/lib/engine/simulate';
 import {
   autoSelectBestXI,
   canDraftPlayer,
   filterPlayersByEra,
   getSnakeDraftTeam,
+  MAX_ROLLS_PER_PICK,
   pickBestAIPlayer,
   rollStumpVerse,
 } from '@/lib/engine/draft';
@@ -115,6 +118,18 @@ function saveHistory(entries: SeasonHistoryEntry[]) {
   }
 }
 
+export interface OnlineFaceOffState {
+  venueId: string;
+  venueName: string;
+  conditions: MatchConditions;
+  hostReady: boolean;
+  guestReady: boolean;
+  rematchInvite: {
+    kind: 'same_squads' | 'new_draft';
+    fromName: string;
+  } | null;
+}
+
 export interface OnlineRoomSession {
   code: string;
   role: RoomRole;
@@ -180,6 +195,8 @@ export interface GameState {
 
   // Online Multiplayer Room state
   onlineRoom: OnlineRoomSession | null;
+  onlineFaceOff: OnlineFaceOffState | null;
+  onlineMatchLive: LiveMatchState | null;
   pendingRoomCode: string | null;
 
   // Helpers
@@ -250,6 +267,13 @@ export interface GameState {
   createOnlineRoom: (hostName: string, mode: RoomMode) => void;
   joinOnlineRoom: (guestName: string, rawCode: string) => void;
   startOnlineDraft: () => void;
+  setOnlineFaceOffVenue: (venueId: string) => void;
+  syncOnlineXIReady: () => void;
+  startOnline1v1Match: (venueId?: string) => void;
+  closeOnlineMatch: () => void;
+  requestOnlineRematch: (kind: 'same_squads' | 'new_draft') => void;
+  acceptOnlineRematch: () => void;
+  declineOnlineRematch: () => void;
   leaveOnlineRoom: () => void;
 }
 
@@ -443,6 +467,309 @@ function advancePlayoffsIfReady(
   return { schedule: next, seasonDone };
 }
 
+function buildDefaultFaceOff(venueId = 'MI'): OnlineFaceOffState {
+  const venueFranchise =
+    ACTIVE_FRANCHISES.find((f) => f.code === venueId) ?? ACTIVE_FRANCHISES[0];
+  const pitch =
+    venueFranchise.pitchBias === 'spin'
+      ? 'Dry turner'
+      : venueFranchise.pitchBias === 'pace'
+      ? 'Green seamer'
+      : venueFranchise.pitchBias === 'batting'
+      ? 'Flat deck'
+      : 'Balanced';
+  return {
+    venueId: venueFranchise.code,
+    venueName: venueFranchise.homeVenue,
+    conditions: {
+      pitch,
+      weather: 'Clear',
+      timeSlot: 'Night • Dew',
+    },
+    hostReady: true,
+    guestReady: true,
+    rematchInvite: null,
+  };
+}
+
+function buildOnline1v1LiveState(params: {
+  roomCode: string;
+  matchSeed: number;
+  hostCode: TeamCode;
+  guestCode: TeamCode;
+  hostXI: string[];
+  hostCaptainId: string | null;
+  guestXI: string[];
+  guestCaptainId: string | null;
+  rosters: Record<TeamCode, TeamRoster>;
+  venueName: string;
+  conditions: MatchConditions;
+  battingFirst: TeamCode;
+}): LiveMatchState {
+  const nextRosters: Record<TeamCode, TeamRoster> = {
+    ...params.rosters,
+    [params.hostCode]: {
+      ...params.rosters[params.hostCode],
+      startingXI: params.hostXI,
+      captainId: params.hostCaptainId,
+      impactSubs: [],
+    },
+    [params.guestCode]: {
+      ...params.rosters[params.guestCode],
+      startingXI: params.guestXI,
+      captainId: params.guestCaptainId,
+      impactSubs: [],
+    },
+  };
+  const match: ScheduledMatch = {
+    id: `online_1v1_${params.roomCode}_${params.matchSeed}`,
+    matchNumber: 1,
+    stage: 'league',
+    homeTeam: params.hostCode,
+    awayTeam: params.guestCode,
+    venue: params.venueName,
+    conditions: params.conditions,
+    status: 'live',
+  };
+  return createLiveMatchState(
+    match,
+    nextRosters,
+    PLAYER_MAP,
+    {},
+    {
+      [params.hostCode]: 'normal',
+      [params.guestCode]: 'normal',
+    },
+    params.matchSeed,
+    params.battingFirst,
+    false
+  );
+}
+
+function handleSharedOnlineEvent(
+  event: RoomBroadcastEvent,
+  clientId: string,
+  get: () => GameState,
+  set: (
+    partial:
+      | Partial<GameState>
+      | ((state: GameState) => Partial<GameState> | GameState)
+  ) => void
+): boolean {
+  const s = get();
+  if (!s.onlineRoom) return false;
+
+  if (event.type === 'roll_update' && event.senderId !== clientId) {
+    set((curr) => ({
+      stumpVerseRollByUser: {
+        ...curr.stumpVerseRollByUser,
+        [event.slot]: event.roll,
+      },
+      retriesByUser: event.retriesByUser,
+    }));
+    return true;
+  }
+
+  if (event.type === 'draft_pick' && event.senderId !== clientId) {
+    if (s.currentPickIndex !== event.pickIndex) return true;
+    const player = PLAYER_MAP[event.playerId];
+    if (!player) return true;
+    const activeTeam =
+      event.slot === 1 ? s.config.user1.code : s.config.user2.code;
+    const roster = s.rosters[activeTeam];
+    const updatedSquad = [...roster.squad, player];
+    const updatedRosters = {
+      ...s.rosters,
+      [activeTeam]: { ...roster, squad: updatedSquad },
+    };
+    const nextPickIndex = s.currentPickIndex + 1;
+    const nextKeys = [...s.draftedPlayerKeys, player.playerKey];
+
+    if (nextPickIndex >= TOTAL_DRAFT_PICKS) {
+      for (const c of [s.config.user1.code, s.config.user2.code]) {
+        const auto = autoSelectBestXI(updatedRosters[c].squad);
+        updatedRosters[c] = {
+          ...updatedRosters[c],
+          startingXI: auto.startingXI,
+          impactSubs: auto.impactSubs,
+          captainId: auto.captainId,
+        };
+      }
+      const schedule = generateLeagueSchedule(s.config.seed, s.getTeamMap());
+      set({
+        rosters: updatedRosters,
+        currentPickIndex: nextPickIndex,
+        draftedPlayerKeys: nextKeys,
+        schedule,
+        activePrepSlot: 1,
+        prepQueueSlots: [1, 2],
+        pendingMatchId: null,
+        phase: 'draft',
+        onlineFaceOff: buildDefaultFaceOff(),
+        onlineRoom: s.onlineRoom
+          ? {
+              ...s.onlineRoom,
+              meta: { ...s.onlineRoom.meta, status: 'face_off' },
+            }
+          : null,
+      });
+    } else {
+      set({
+        rosters: updatedRosters,
+        currentPickIndex: nextPickIndex,
+        draftedPlayerKeys: nextKeys,
+        stumpVerseRollByUser: {
+          ...s.stumpVerseRollByUser,
+          [event.slot]: null,
+        },
+        retriesByUser: {
+          1: MAX_ROLLS_PER_PICK,
+          2: MAX_ROLLS_PER_PICK,
+        },
+      });
+    }
+    return true;
+  }
+
+  if (event.type === 'match_ready' && event.senderId !== clientId) {
+    const teamCode =
+      event.slot === 1 ? s.config.user1.code : s.config.user2.code;
+    set((curr) => ({
+      rosters: {
+        ...curr.rosters,
+        [teamCode]: {
+          ...curr.rosters[teamCode],
+          startingXI: event.xiIds,
+          captainId: event.captainId,
+        },
+      },
+      onlineFaceOff: curr.onlineFaceOff
+        ? {
+            ...curr.onlineFaceOff,
+            hostReady: event.slot === 1 ? true : curr.onlineFaceOff.hostReady,
+            guestReady: event.slot === 2 ? true : curr.onlineFaceOff.guestReady,
+          }
+        : null,
+    }));
+    return true;
+  }
+
+  if (event.type === 'start_1v1_match' && event.senderId !== clientId) {
+    const live = buildOnline1v1LiveState({
+      roomCode: s.onlineRoom.code,
+      matchSeed: event.matchSeed,
+      hostCode: s.config.user1.code,
+      guestCode: s.config.user2.code,
+      hostXI: event.hostXI,
+      hostCaptainId: event.hostCaptainId,
+      guestXI: event.guestXI,
+      guestCaptainId: event.guestCaptainId,
+      rosters: s.rosters,
+      venueName: event.venueName,
+      conditions: event.conditions,
+      battingFirst: event.battingFirst,
+    });
+    set({
+      onlineMatchLive: live,
+      onlineFaceOff: s.onlineFaceOff
+        ? {
+            ...s.onlineFaceOff,
+            venueId: event.venueId,
+            venueName: event.venueName,
+            conditions: event.conditions,
+            rematchInvite: null,
+          }
+        : null,
+      onlineRoom: {
+        ...s.onlineRoom,
+        meta: { ...s.onlineRoom.meta, status: 'live_match' },
+      },
+    });
+    return true;
+  }
+
+  if (event.type === 'rematch_request' && event.senderId !== clientId) {
+    set((curr) => ({
+      onlineFaceOff: curr.onlineFaceOff
+        ? {
+            ...curr.onlineFaceOff,
+            rematchInvite: {
+              kind: event.kind,
+              fromName: event.senderName,
+            },
+          }
+        : {
+            ...buildDefaultFaceOff(),
+            rematchInvite: {
+              kind: event.kind,
+              fromName: event.senderName,
+            },
+          },
+    }));
+    return true;
+  }
+
+  if (event.type === 'rematch_accept' && event.senderId !== clientId) {
+    if (event.kind === 'new_draft') {
+      const updatedMeta: OnlineRoomMeta = {
+        ...s.onlineRoom.meta,
+        status: 'waiting',
+        seed: Math.floor(100000 + Math.random() * 899999),
+      };
+      set({
+        phase: 'rooms',
+        onlineMatchLive: null,
+        onlineFaceOff: null,
+        currentPickIndex: 0,
+        draftedPlayerKeys: [],
+        onlineRoom: {
+          ...s.onlineRoom,
+          meta: updatedMeta,
+        },
+      });
+      return true;
+    }
+
+    if (
+      event.kind === 'same_squads' &&
+      event.matchSeed !== undefined &&
+      event.venueName &&
+      event.conditions &&
+      event.battingFirst
+    ) {
+      const hostRoster = s.rosters[s.config.user1.code];
+      const guestRoster = s.rosters[s.config.user2.code];
+      const live = buildOnline1v1LiveState({
+        roomCode: s.onlineRoom.code,
+        matchSeed: event.matchSeed,
+        hostCode: s.config.user1.code,
+        guestCode: s.config.user2.code,
+        hostXI: hostRoster.startingXI,
+        hostCaptainId: hostRoster.captainId,
+        guestXI: guestRoster.startingXI,
+        guestCaptainId: guestRoster.captainId,
+        rosters: s.rosters,
+        venueName: event.venueName,
+        conditions: event.conditions,
+        battingFirst: event.battingFirst,
+      });
+      set({
+        onlineMatchLive: live,
+        onlineFaceOff: s.onlineFaceOff
+          ? { ...s.onlineFaceOff, rematchInvite: null }
+          : null,
+        onlineRoom: {
+          ...s.onlineRoom,
+          meta: { ...s.onlineRoom.meta, status: 'live_match' },
+        },
+      });
+    }
+    return true;
+  }
+
+  return false;
+}
+
 export const useGameStore = create<GameState>((set, get) => ({
   roomId: 'local-room-12',
   phase: 'setup',
@@ -466,7 +793,7 @@ export const useGameStore = create<GameState>((set, get) => ({
   rosters: buildInitial12Rosters(DEFAULT_USER1, DEFAULT_USER2),
   draftedPlayerKeys: [],
   stumpVerseRollByUser: { 1: null, 2: null },
-  retriesByUser: { 1: 3, 2: 3 },
+  retriesByUser: { 1: MAX_ROLLS_PER_PICK, 2: MAX_ROLLS_PER_PICK },
   activePrepSlot: 1,
   prepQueueSlots: [1, 2],
   userTactics: {
@@ -480,6 +807,8 @@ export const useGameStore = create<GameState>((set, get) => ({
   pendingMatchId: null,
   seasonHistory: loadHistory(),
   onlineRoom: null,
+  onlineFaceOff: null,
+  onlineMatchLive: null,
   pendingRoomCode: null,
 
   getTeamMap: () => {
@@ -588,7 +917,7 @@ export const useGameStore = create<GameState>((set, get) => ({
       rosters,
       draftedPlayerKeys: [],
       stumpVerseRollByUser: { 1: initialRoll1, 2: null },
-      retriesByUser: { 1: 3, 2: 3 },
+      retriesByUser: { 1: MAX_ROLLS_PER_PICK, 2: MAX_ROLLS_PER_PICK },
       activePrepSlot: 1,
       prepQueueSlots: [1, 2],
       userTactics: { [u1.code]: 'normal', [u2.code]: 'normal' },
@@ -682,11 +1011,12 @@ export const useGameStore = create<GameState>((set, get) => ({
         activePrepSlot: 1,
         prepQueueSlots: [1, 2],
         pendingMatchId: null,
-        phase: 'xi_builder',
+        phase: state.onlineRoom ? 'draft' : 'xi_builder',
+        onlineFaceOff: state.onlineRoom ? buildDefaultFaceOff() : null,
         onlineRoom: state.onlineRoom
           ? {
               ...state.onlineRoom,
-              meta: { ...state.onlineRoom.meta, status: 'completed' },
+              meta: { ...state.onlineRoom.meta, status: 'face_off' },
             }
           : null,
       });
@@ -715,6 +1045,11 @@ export const useGameStore = create<GameState>((set, get) => ({
           )
         : null;
 
+    const nextRetries: Record<1 | 2, number> = {
+      1: MAX_ROLLS_PER_PICK,
+      2: MAX_ROLLS_PER_PICK,
+    };
+
     set({
       rosters: updatedRosters,
       currentPickIndex: nextPickIndex,
@@ -724,6 +1059,7 @@ export const useGameStore = create<GameState>((set, get) => ({
         [activeSlot]: null,
         [nextSlot]: nextRoll,
       },
+      retriesByUser: nextRetries,
     });
     if (state.onlineRoom && activeRoomConnection) {
       const senderId = state.onlineRoom.clientId;
@@ -738,7 +1074,7 @@ export const useGameStore = create<GameState>((set, get) => ({
         type: 'roll_update',
         slot: nextSlot,
         roll: nextRoll,
-        retriesByUser: state.retriesByUser,
+        retriesByUser: nextRetries,
         senderId,
       });
     }
@@ -1031,6 +1367,10 @@ export const useGameStore = create<GameState>((set, get) => ({
 
   stepLiveBall: () => {
     const s = get();
+    if (s.onlineMatchLive) {
+      set({ onlineMatchLive: stepBall({ ...s.onlineMatchLive }) });
+      return;
+    }
     if (s.quickLiveMatch) {
       set({ quickLiveMatch: stepBall({ ...s.quickLiveMatch }) });
       return;
@@ -1072,6 +1412,10 @@ export const useGameStore = create<GameState>((set, get) => ({
 
   stepLiveOver: () => {
     const s = get();
+    if (s.onlineMatchLive) {
+      set({ onlineMatchLive: stepOver({ ...s.onlineMatchLive }) });
+      return;
+    }
     if (s.quickLiveMatch) {
       set({ quickLiveMatch: stepOver({ ...s.quickLiveMatch }) });
       return;
@@ -1113,6 +1457,10 @@ export const useGameStore = create<GameState>((set, get) => ({
 
   finishLiveMatch: () => {
     const s = get();
+    if (s.onlineMatchLive) {
+      set({ onlineMatchLive: simulateToMatchEnd({ ...s.onlineMatchLive }) });
+      return;
+    }
     if (s.quickLiveMatch) {
       set({ quickLiveMatch: simulateToMatchEnd({ ...s.quickLiveMatch }) });
       return;
@@ -1150,7 +1498,14 @@ export const useGameStore = create<GameState>((set, get) => ({
 
   setLiveTactic: (team, tactic) =>
     set((s) =>
-      s.quickLiveMatch
+      s.onlineMatchLive
+        ? {
+            onlineMatchLive: {
+              ...s.onlineMatchLive,
+              tactics: { ...s.onlineMatchLive.tactics, [team]: tactic },
+            },
+          }
+        : s.quickLiveMatch
         ? {
             quickLiveMatch: {
               ...s.quickLiveMatch,
@@ -1346,6 +1701,8 @@ export const useGameStore = create<GameState>((set, get) => ({
         const s = get();
         if (!s.onlineRoom || s.onlineRoom.code !== code) return;
 
+        if (handleSharedOnlineEvent(event, clientId, get, set)) return;
+
         if (event.type === 'join_request') {
           const updatedMeta: OnlineRoomMeta = {
             ...s.onlineRoom.meta,
@@ -1365,76 +1722,6 @@ export const useGameStore = create<GameState>((set, get) => ({
             type: 'room_sync',
             meta: updatedMeta,
           });
-          return;
-        }
-
-        if (event.type === 'roll_update' && event.senderId !== clientId) {
-          set((curr) => ({
-            stumpVerseRollByUser: {
-              ...curr.stumpVerseRollByUser,
-              [event.slot]: event.roll,
-            },
-            retriesByUser: event.retriesByUser,
-          }));
-          return;
-        }
-
-        if (event.type === 'draft_pick' && event.senderId !== clientId) {
-          if (s.currentPickIndex !== event.pickIndex) return;
-          const player = PLAYER_MAP[event.playerId];
-          if (!player) return;
-          const activeTeam =
-            event.slot === 1 ? s.config.user1.code : s.config.user2.code;
-          const roster = s.rosters[activeTeam];
-          const updatedSquad = [...roster.squad, player];
-          const updatedRosters = {
-            ...s.rosters,
-            [activeTeam]: { ...roster, squad: updatedSquad },
-          };
-          const nextPickIndex = s.currentPickIndex + 1;
-          const nextKeys = [...s.draftedPlayerKeys, player.playerKey];
-
-          if (nextPickIndex >= TOTAL_DRAFT_PICKS) {
-            for (const c of [s.config.user1.code, s.config.user2.code]) {
-              const auto = autoSelectBestXI(updatedRosters[c].squad);
-              updatedRosters[c] = {
-                ...updatedRosters[c],
-                startingXI: auto.startingXI,
-                impactSubs: auto.impactSubs,
-                captainId: auto.captainId,
-              };
-            }
-            const schedule = generateLeagueSchedule(
-              s.config.seed,
-              s.getTeamMap()
-            );
-            set({
-              rosters: updatedRosters,
-              currentPickIndex: nextPickIndex,
-              draftedPlayerKeys: nextKeys,
-              schedule,
-              activePrepSlot: 1,
-              prepQueueSlots: [1, 2],
-              pendingMatchId: null,
-              phase: 'xi_builder',
-              onlineRoom: s.onlineRoom
-                ? {
-                    ...s.onlineRoom,
-                    meta: { ...s.onlineRoom.meta, status: 'completed' },
-                  }
-                : null,
-            });
-          } else {
-            set({
-              rosters: updatedRosters,
-              currentPickIndex: nextPickIndex,
-              draftedPlayerKeys: nextKeys,
-              stumpVerseRollByUser: {
-                ...s.stumpVerseRollByUser,
-                [event.slot]: null,
-              },
-            });
-          }
           return;
         }
 
@@ -1541,6 +1828,8 @@ export const useGameStore = create<GameState>((set, get) => ({
         const s = get();
         if (!s.onlineRoom || s.onlineRoom.code !== code) return;
 
+        if (handleSharedOnlineEvent(event, clientId, get, set)) return;
+
         if (event.type === 'room_sync') {
           set({
             onlineRoom: {
@@ -1561,6 +1850,8 @@ export const useGameStore = create<GameState>((set, get) => ({
 
           set({
             customDeckKeys: [],
+            onlineFaceOff: null,
+            onlineMatchLive: null,
             onlineRoom: {
               ...s.onlineRoom,
               meta: m,
@@ -1582,76 +1873,6 @@ export const useGameStore = create<GameState>((set, get) => ({
                 1: event.initialRoll ?? null,
               },
             }));
-          }
-          return;
-        }
-
-        if (event.type === 'roll_update' && event.senderId !== clientId) {
-          set((curr) => ({
-            stumpVerseRollByUser: {
-              ...curr.stumpVerseRollByUser,
-              [event.slot]: event.roll,
-            },
-            retriesByUser: event.retriesByUser,
-          }));
-          return;
-        }
-
-        if (event.type === 'draft_pick' && event.senderId !== clientId) {
-          if (s.currentPickIndex !== event.pickIndex) return;
-          const player = PLAYER_MAP[event.playerId];
-          if (!player) return;
-          const activeTeam =
-            event.slot === 1 ? s.config.user1.code : s.config.user2.code;
-          const roster = s.rosters[activeTeam];
-          const updatedSquad = [...roster.squad, player];
-          const updatedRosters = {
-            ...s.rosters,
-            [activeTeam]: { ...roster, squad: updatedSquad },
-          };
-          const nextPickIndex = s.currentPickIndex + 1;
-          const nextKeys = [...s.draftedPlayerKeys, player.playerKey];
-
-          if (nextPickIndex >= TOTAL_DRAFT_PICKS) {
-            for (const c of [s.config.user1.code, s.config.user2.code]) {
-              const auto = autoSelectBestXI(updatedRosters[c].squad);
-              updatedRosters[c] = {
-                ...updatedRosters[c],
-                startingXI: auto.startingXI,
-                impactSubs: auto.impactSubs,
-                captainId: auto.captainId,
-              };
-            }
-            const schedule = generateLeagueSchedule(
-              s.config.seed,
-              s.getTeamMap()
-            );
-            set({
-              rosters: updatedRosters,
-              currentPickIndex: nextPickIndex,
-              draftedPlayerKeys: nextKeys,
-              schedule,
-              activePrepSlot: 1,
-              prepQueueSlots: [1, 2],
-              pendingMatchId: null,
-              phase: 'xi_builder',
-              onlineRoom: s.onlineRoom
-                ? {
-                    ...s.onlineRoom,
-                    meta: { ...s.onlineRoom.meta, status: 'completed' },
-                  }
-                : null,
-            });
-          } else {
-            set({
-              rosters: updatedRosters,
-              currentPickIndex: nextPickIndex,
-              draftedPlayerKeys: nextKeys,
-              stumpVerseRollByUser: {
-                ...s.stumpVerseRollByUser,
-                [event.slot]: null,
-              },
-            });
           }
           return;
         }
@@ -1731,6 +1952,196 @@ export const useGameStore = create<GameState>((set, get) => ({
     });
   },
 
+  setOnlineFaceOffVenue: (venueId) =>
+    set({
+      onlineFaceOff: buildDefaultFaceOff(venueId),
+    }),
+
+  syncOnlineXIReady: () => {
+    const s = get();
+    if (!s.onlineRoom || !activeRoomConnection) return;
+    const slot = s.onlineRoom.mySlot;
+    const teamCode = slot === 1 ? s.config.user1.code : s.config.user2.code;
+    const roster = s.rosters[teamCode];
+    if (!roster) return;
+    void activeRoomConnection.send({
+      type: 'match_ready',
+      slot,
+      xiIds: roster.startingXI,
+      captainId: roster.captainId,
+      senderId: s.onlineRoom.clientId,
+    });
+  },
+
+  startOnline1v1Match: (venueId) => {
+    const s = get();
+    if (!s.onlineRoom || s.onlineRoom.role !== 'host') return;
+    const faceOff = venueId
+      ? buildDefaultFaceOff(venueId)
+      : s.onlineFaceOff ?? buildDefaultFaceOff('MI');
+    const matchSeed = Math.floor(100000 + Math.random() * 899999);
+    const rng = createSeededRng(matchSeed);
+    const hostCode = s.config.user1.code;
+    const guestCode = s.config.user2.code;
+    const tossWinner = rng() < 0.5 ? hostCode : guestCode;
+    const battingFirst = rng() < 0.5 ? hostCode : guestCode;
+
+    const hostRoster = s.rosters[hostCode];
+    const guestRoster = s.rosters[guestCode];
+
+    const live = buildOnline1v1LiveState({
+      roomCode: s.onlineRoom.code,
+      matchSeed,
+      hostCode,
+      guestCode,
+      hostXI: hostRoster.startingXI,
+      hostCaptainId: hostRoster.captainId,
+      guestXI: guestRoster.startingXI,
+      guestCaptainId: guestRoster.captainId,
+      rosters: s.rosters,
+      venueName: faceOff.venueName,
+      conditions: faceOff.conditions,
+      battingFirst,
+    });
+
+    set({
+      onlineMatchLive: live,
+      onlineFaceOff: { ...faceOff, rematchInvite: null },
+      onlineRoom: {
+        ...s.onlineRoom,
+        meta: { ...s.onlineRoom.meta, status: 'live_match' },
+      },
+    });
+
+    void activeRoomConnection?.send({
+      type: 'start_1v1_match',
+      matchSeed,
+      hostXI: hostRoster.startingXI,
+      hostCaptainId: hostRoster.captainId,
+      guestXI: guestRoster.startingXI,
+      guestCaptainId: guestRoster.captainId,
+      venueId: faceOff.venueId,
+      venueName: faceOff.venueName,
+      conditions: faceOff.conditions,
+      tossWinner,
+      battingFirst,
+      senderId: s.onlineRoom.clientId,
+    });
+  },
+
+  closeOnlineMatch: () => {
+    const s = get();
+    set({
+      onlineMatchLive: null,
+      onlineRoom: s.onlineRoom
+        ? {
+            ...s.onlineRoom,
+            meta: { ...s.onlineRoom.meta, status: 'face_off' },
+          }
+        : null,
+    });
+  },
+
+  requestOnlineRematch: (kind) => {
+    const s = get();
+    if (!s.onlineRoom || !activeRoomConnection) return;
+    const myName =
+      s.onlineRoom.role === 'host'
+        ? s.onlineRoom.meta.hostName
+        : s.onlineRoom.meta.guestName ?? 'Guest';
+    void activeRoomConnection.send({
+      type: 'rematch_request',
+      kind,
+      senderName: myName,
+      senderId: s.onlineRoom.clientId,
+    });
+  },
+
+  acceptOnlineRematch: () => {
+    const s = get();
+    const invite = s.onlineFaceOff?.rematchInvite;
+    if (!s.onlineRoom || !invite) return;
+
+    if (invite.kind === 'new_draft') {
+      const updatedMeta: OnlineRoomMeta = {
+        ...s.onlineRoom.meta,
+        status: 'waiting',
+        seed: Math.floor(100000 + Math.random() * 899999),
+      };
+      set({
+        phase: 'rooms',
+        onlineMatchLive: null,
+        onlineFaceOff: null,
+        currentPickIndex: 0,
+        draftedPlayerKeys: [],
+        onlineRoom: {
+          ...s.onlineRoom,
+          meta: updatedMeta,
+        },
+      });
+      void activeRoomConnection?.send({
+        type: 'rematch_accept',
+        kind: 'new_draft',
+        senderId: s.onlineRoom.clientId,
+      });
+      return;
+    }
+
+    const faceOff = s.onlineFaceOff ?? buildDefaultFaceOff('MI');
+    const matchSeed = Math.floor(100000 + Math.random() * 899999);
+    const rng = createSeededRng(matchSeed);
+    const hostCode = s.config.user1.code;
+    const guestCode = s.config.user2.code;
+    const tossWinner = rng() < 0.5 ? hostCode : guestCode;
+    const battingFirst = rng() < 0.5 ? hostCode : guestCode;
+
+    const hostRoster = s.rosters[hostCode];
+    const guestRoster = s.rosters[guestCode];
+
+    const live = buildOnline1v1LiveState({
+      roomCode: s.onlineRoom.code,
+      matchSeed,
+      hostCode,
+      guestCode,
+      hostXI: hostRoster.startingXI,
+      hostCaptainId: hostRoster.captainId,
+      guestXI: guestRoster.startingXI,
+      guestCaptainId: guestRoster.captainId,
+      rosters: s.rosters,
+      venueName: faceOff.venueName,
+      conditions: faceOff.conditions,
+      battingFirst,
+    });
+
+    set({
+      onlineMatchLive: live,
+      onlineFaceOff: { ...faceOff, rematchInvite: null },
+      onlineRoom: {
+        ...s.onlineRoom,
+        meta: { ...s.onlineRoom.meta, status: 'live_match' },
+      },
+    });
+
+    void activeRoomConnection?.send({
+      type: 'rematch_accept',
+      kind: 'same_squads',
+      matchSeed,
+      venueId: faceOff.venueId,
+      venueName: faceOff.venueName,
+      conditions: faceOff.conditions,
+      tossWinner,
+      battingFirst,
+      senderId: s.onlineRoom.clientId,
+    });
+  },
+
+  declineOnlineRematch: () =>
+    set((s) => ({
+      onlineFaceOff: s.onlineFaceOff
+        ? { ...s.onlineFaceOff, rematchInvite: null }
+        : null,
+    })),
+
   leaveOnlineRoom: () => {
     const s = get();
     if (s.onlineRoom && activeRoomConnection) {
@@ -1742,7 +2153,11 @@ export const useGameStore = create<GameState>((set, get) => ({
       void activeRoomConnection.disconnect();
       activeRoomConnection = null;
     }
-    set({ onlineRoom: null });
+    set({
+      onlineRoom: null,
+      onlineFaceOff: null,
+      onlineMatchLive: null,
+    });
   },
 
   resetToLobby: () => {

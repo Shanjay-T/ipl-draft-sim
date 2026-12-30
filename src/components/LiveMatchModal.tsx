@@ -34,9 +34,17 @@ export default function LiveMatchModal() {
     config,
     liveMatch: seasonLiveMatch,
     quickLiveMatch,
+    onlineMatchLive,
+    onlineRoom,
+    onlineFaceOff,
     rosters: seasonRosters,
     closeLiveMatch,
     closeQuickMatch,
+    closeOnlineMatch,
+    requestOnlineRematch,
+    acceptOnlineRematch,
+    declineOnlineRematch,
+    leaveOnlineRoom,
     stepLiveBall,
     stepLiveOver,
     finishLiveMatch,
@@ -44,10 +52,15 @@ export default function LiveMatchModal() {
     applyLiveImpactSub,
   } = useGameStore();
 
-  const isQuickMatch = Boolean(quickLiveMatch);
-  const liveMatch = quickLiveMatch ?? seasonLiveMatch;
+  const isOnline1v1 = Boolean(onlineMatchLive);
+  const isQuickMatch = Boolean(quickLiveMatch) && !isOnline1v1;
+  const liveMatch = onlineMatchLive ?? quickLiveMatch ?? seasonLiveMatch;
   const rosters = liveMatch?.rosters ?? seasonRosters;
-  const handleClose = isQuickMatch ? closeQuickMatch : closeLiveMatch;
+  const handleClose = isOnline1v1
+    ? closeOnlineMatch
+    : isQuickMatch
+    ? closeQuickMatch
+    : closeLiveMatch;
 
   const [pausedMatchId, setPausedMatchId] = useState<string | null>(null);
   const [speed, setSpeed] = useState<FlowSpeed>('1x');
@@ -293,7 +306,10 @@ export default function LiveMatchModal() {
     let guard = 0;
     while (guard < 16) {
       guard++;
-      const curr = useGameStore.getState().quickLiveMatch ?? useGameStore.getState().liveMatch;
+      const curr =
+        useGameStore.getState().onlineMatchLive ??
+        useGameStore.getState().quickLiveMatch ??
+        useGameStore.getState().liveMatch;
       if (!curr || curr.isComplete) break;
       const activeInn =
         curr.currentInnings === 1 ? curr.innings1 : curr.innings2 ?? curr.innings1;
@@ -332,7 +348,14 @@ export default function LiveMatchModal() {
                     : 'bg-amber-400'
                 }`}
               />
-              {liveMatch.isComplete ? 'FINAL' : isPlaying ? 'LIVE BROADCAST' : 'PAUSED'} · Match {liveMatch.match.matchNumber} · {liveMatch.match.venue}
+              {isOnline1v1 && onlineRoom ? (
+                <span className="px-2 py-0.5 rounded bg-[#22e56b]/15 border border-[#22e56b]/50 text-[#22e56b] text-[10px] font-black tracking-wider">
+                  LIVE 1V1 · {onlineRoom.code}
+                </span>
+              ) : null}
+              {liveMatch.isComplete ? 'FINAL' : isPlaying ? 'LIVE BROADCAST' : 'PAUSED'} ·{' '}
+              {!isOnline1v1 && `Match ${liveMatch.match.matchNumber} · `}
+              {liveMatch.match.venue}
               {isFinalOver && (
                 <span className="px-2 py-0.5 rounded bg-[#ef4444]/15 border border-[#ef4444]/50 text-[#ef4444] text-[10px] font-black">
                   FINAL OVER
@@ -340,7 +363,11 @@ export default function LiveMatchModal() {
               )}
             </div>
             <div className="font-display text-2xl text-white">
-              {liveMatch.match.homeTeam} vs {liveMatch.match.awayTeam}
+              {isOnline1v1 && onlineRoom
+                ? `${onlineRoom.meta.hostName} vs ${
+                    onlineRoom.meta.guestName ?? config.user2.name
+                  }`
+                : `${liveMatch.match.homeTeam} vs ${liveMatch.match.awayTeam}`}
             </div>
           </div>
           <button
@@ -538,9 +565,20 @@ export default function LiveMatchModal() {
 
           {/* Post-Match Chalkboard Summary */}
           {liveMatch.isComplete && (
-            <div className="bg-[#06140d] border border-[#22e56b]/45 rounded-lg p-4 space-y-2">
-              <div className="text-center font-display text-2xl text-[#22e56b]">
-                {liveMatch.match.marginText}
+            <div className="bg-[#06140d] border border-[#22e56b]/45 rounded-lg p-4 space-y-2.5">
+              <div className="text-center font-display text-2xl text-[#22e56b] uppercase tracking-wide">
+                {isOnline1v1 && onlineRoom && liveMatch.match.winner
+                  ? (() => {
+                      const winnerName =
+                        liveMatch.match.winner === config.user1.code
+                          ? onlineRoom.meta.hostName
+                          : onlineRoom.meta.guestName ?? config.user2.name;
+                      return (liveMatch.match.marginText ?? '').replace(
+                        liveMatch.match.winner,
+                        winnerName.toUpperCase()
+                      );
+                    })()
+                  : liveMatch.match.marginText}
               </div>
               {liveMatch.match.whyLines && liveMatch.match.whyLines.length > 0 ? (
                 <div className="bg-black/40 border border-white/10 rounded-md p-3 font-mono text-[11px] text-slate-200 space-y-1">
@@ -582,6 +620,54 @@ export default function LiveMatchModal() {
                   >
                     New Quick Match
                   </button>
+                </div>
+              )}
+              {isOnline1v1 && (
+                <div className="pt-2 space-y-2.5">
+                  {onlineFaceOff?.rematchInvite && (
+                    <div className="bg-[#0d1720] border border-[#22e56b]/50 rounded-md px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-200 font-semibold">
+                        {onlineFaceOff.rematchInvite.fromName} wants{' '}
+                        {onlineFaceOff.rematchInvite.kind === 'same_squads'
+                          ? 'a rematch (same squads)'
+                          : 'a new 1v1 draft'}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={acceptOnlineRematch}
+                          className="px-3 py-1 rounded bg-[#22e56b] text-[#070d12] font-bold text-[11px] cursor-pointer"
+                        >
+                          ACCEPT
+                        </button>
+                        <button
+                          onClick={declineOnlineRematch}
+                          className="px-3 py-1 rounded bg-[#070d12] border border-white/[0.12] text-slate-300 font-bold text-[11px] cursor-pointer"
+                        >
+                          DECLINE
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      onClick={() => requestOnlineRematch('same_squads')}
+                      className="px-4 py-1.5 rounded-md bg-[#22e56b] hover:bg-[#1fd160] text-[#070d12] font-bold text-xs cursor-pointer"
+                    >
+                      REMATCH
+                    </button>
+                    <button
+                      onClick={() => requestOnlineRematch('new_draft')}
+                      className="px-4 py-1.5 rounded-md bg-[#0d1720] hover:bg-white/[0.08] border border-white/[0.12] text-white font-bold text-xs cursor-pointer"
+                    >
+                      NEW 1V1 DRAFT
+                    </button>
+                    <button
+                      onClick={leaveOnlineRoom}
+                      className="px-4 py-1.5 rounded-md bg-[#070d12] hover:bg-white/[0.08] border border-white/[0.08] text-slate-300 font-bold text-xs cursor-pointer"
+                    >
+                      LEAVE ROOM
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -653,7 +739,7 @@ export default function LiveMatchModal() {
                 )}
               </div>
 
-              {controlledTeam && (
+              {controlledTeam && !isOnline1v1 && (
                 <div className="flex flex-wrap items-center gap-2">
                   {userTeamsInMatch.length === 2 && (
                     <div className="flex items-center gap-1 bg-[#0d1720] p-1 rounded border border-white/[0.08]">

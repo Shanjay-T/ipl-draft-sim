@@ -6,6 +6,7 @@ export const SQUAD_SIZE = 15;
 export const MAX_OVERSEAS_SQUAD = 6;
 export const MAX_OVERSEAS_XI = 4;
 export const MAX_IMPACT_SUBS = 4;
+export const MAX_ROLLS_PER_PICK = 3;
 
 export function filterPlayersByEra(
   players: PlayerSeason[],

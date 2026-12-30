@@ -1,10 +1,10 @@
 'use client';
 
 import { createClient, RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
-import { StumpVerseRoll } from '@/types/tournament';
+import { MatchConditions, StumpVerseRoll, TeamCode } from '@/types/tournament';
 
 export type RoomMode = 'all_time' | 'current_squads';
-export type RoomStatus = 'waiting' | 'drafting' | 'completed';
+export type RoomStatus = 'waiting' | 'drafting' | 'face_off' | 'live_match' | 'completed';
 export type RoomRole = 'host' | 'guest';
 
 export interface OnlineRoomMeta {
@@ -34,6 +34,44 @@ export type RoomBroadcastEvent =
       playerId: string;
       slot: 1 | 2;
       pickIndex: number;
+      senderId: string;
+    }
+  | {
+      type: 'match_ready';
+      slot: 1 | 2;
+      xiIds: string[];
+      captainId: string | null;
+      senderId: string;
+    }
+  | {
+      type: 'start_1v1_match';
+      matchSeed: number;
+      hostXI: string[];
+      hostCaptainId: string | null;
+      guestXI: string[];
+      guestCaptainId: string | null;
+      venueId: string;
+      venueName: string;
+      conditions: MatchConditions;
+      tossWinner: TeamCode;
+      battingFirst: TeamCode;
+      senderId: string;
+    }
+  | {
+      type: 'rematch_request';
+      kind: 'same_squads' | 'new_draft';
+      senderName: string;
+      senderId: string;
+    }
+  | {
+      type: 'rematch_accept';
+      kind: 'same_squads' | 'new_draft';
+      matchSeed?: number;
+      venueId?: string;
+      venueName?: string;
+      conditions?: MatchConditions;
+      tossWinner?: TeamCode;
+      battingFirst?: TeamCode;
       senderId: string;
     }
   | { type: 'leave_room'; role: RoomRole; clientId: string };
